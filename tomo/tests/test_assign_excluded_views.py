@@ -48,6 +48,7 @@ from tomo.tests import (
     TS_01, TS_03, TS_43, TS_45, TS_54
 )
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from tomo.tests.protocol_test_utils import SyntheticInputsTest
 
 with weakImport("imod"):
     from imod.protocols import ProtImodExcludeViews
@@ -381,3 +382,23 @@ class TestAssignExcludedViews(TestBaseCentralizedLayer):
             isHeterogeneousSet=True,
             excludedViewsDict=testExcludedViews,
             presentTsIds=[TS_03, TS_54])
+
+
+class TestAssignExcludedViewsSteps(SyntheticInputsTest):
+    """A transfer step can run again, as Continue does after a crash, without breaking the output."""
+
+    def testARepeatedTransferPublishesTheTiltSeriesOnce(self):
+        prot = self.proj.newProtocol(ProtAssignExcludedViews)
+        prot.inputSourceTiltSeries.copy(self._tsSet('source', {'TS_01': 3}, enabled={'TS_01': [True, False, True]}))
+        prot.inputTargetTiltSeries.copy(self._tsSet('target', {'TS_01': 3}))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot._initialize()
+
+        # The step published and is run again (it was not marked as finished before a crash)
+        prot._transferExclusionsStep('TS_01')
+        prot._transferExclusionsStep('TS_01')
+
+        outTsSet = getattr(prot, prot._possibleOutputs.tiltSeries.name)
+        self.assertEqual(self._tsContents(outTsSet), {'TS_01': 3})
+        self.assertEqual([ti.isEnabled() for ti in outTsSet.getFirstItem().iterItems(orderBy='id')], [True, False, True])

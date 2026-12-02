@@ -108,29 +108,41 @@ class ProtInvertTiltAngles(EMProtocol):
     def _invertAnglesStep(self, tsId: str):
         inTs = self.tsDict[tsId]
         outTsSet = self._getOutputTsSet()
-        newTs = TiltSeries()
-        newTs.copyInfo(inTs)
-        outTsSet.append(newTs)
+        # Each output is checked on its own: a previous execution of this step, e.g. before a Continue,
+        # may have published the tilt series but not its CTF
+        if len(outTsSet) and tsId in outTsSet.getTSIds():
+            logger.info(cyanStr(f"tsId = {tsId} - tilt series already in the output, skipping it."))
+        else:
+            # Every tilt image is built before anything is published
+            newTis = []
+            for inTi in inTs.iterItems():
+                newTi = inTi.clone()
+                newTi.setTiltAngle(-1 * inTi.getTiltAngle())
+                newTis.append(newTi)
 
-        for inTi in inTs.iterItems():
-            newTi = inTi.clone()
-            newTi.setTiltAngle(-1 * inTi.getTiltAngle())
-            newTs.append(newTi)
+            newTs = TiltSeries()
+            newTs.copyInfo(inTs)
+            outTsSet.append(newTs)
+            for newTi in newTis:
+                newTs.append(newTi)
 
-        newTs.write()
-        outTsSet.update(newTs)
-        outTsSet.write()
+            newTs.write()
+            outTsSet.update(newTs)
+            outTsSet.write()
 
         # Generate the output CTFs
         if self.ctfDict:
             inCtf = self.ctfDict[tsId]
             outCtfSet = self._getOutputCtfSet()
+            if len(outCtfSet) and tsId in outCtfSet.getTSIds():
+                logger.info(cyanStr(f"tsId = {tsId} - CTF already in the output, skipping it."))
+                return
+            newCtfTomos = [ctfTomo.clone() for ctfTomo in inCtf.iterItems()]
             newCtf = inCtf.clone()
             newCtf.setTiltSeries(self.tsDict[tsId])
             outCtfSet.append(newCtf)
 
-            for ctfTomo in inCtf.iterItems():
-                newCtfTomo = ctfTomo.clone()
+            for newCtfTomo in newCtfTomos:
                 newCtf.append(newCtfTomo)
 
             newCtf.write()

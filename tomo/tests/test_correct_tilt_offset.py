@@ -26,6 +26,7 @@ from pyworkflow.tests import BaseTest, setupTestProject
 from . import DataSet
 
 from tomo.protocols.protocol_correct_tilt_offset import ProtCorrectTiltOffset
+from tomo.tests.protocol_test_utils import SyntheticInputsTest
 from tomo.protocols.protocol_ts_import import ProtImportTs
 from tomo.protocols.protocol_import_tomomasks import ProtImportTomomasks
 import os
@@ -78,4 +79,20 @@ class TestCorrectTiltOffset(BaseTest):
         self.assertEqual(acqInfo.getAngleMax(), maxAngle+tiltOffset)
 
 
+class TestCorrectTiltOffsetSteps(SyntheticInputsTest):
+    """The offset moves the tilt angles and the angular range of the acquisition."""
 
+    def testTheOffsetMovesTheWholeAngularRange(self):
+        prot = self.proj.newProtocol(ProtCorrectTiltOffset, tiltOffset=5)
+        prot.inputTiltSeries.copy(self._tsSet('input', {'TS_01': 3}))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+
+        prot.correctOffSetStep()
+
+        ts = getattr(prot, prot._possibleOutputs.tiltSeries.name).getFirstItem()
+        self.assertEqual([ti.getTiltAngle() for ti in ts.iterItems(orderBy='id')], [-25, 5, 35])
+        acq = ts.getAcquisition()
+        self.assertEqual((acq.getAngleMin(), acq.getAngleMax()), (-25, 35))
+        setAcq = getattr(prot, prot._possibleOutputs.tiltSeries.name).getAcquisition()
+        self.assertEqual((setAcq.getAngleMin(), setAcq.getAngleMax()), (-25, 35))

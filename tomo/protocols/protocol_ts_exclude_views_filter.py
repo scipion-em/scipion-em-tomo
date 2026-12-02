@@ -28,7 +28,7 @@ import logging
 import traceback
 from dataclasses import dataclass, asdict
 from enum import Enum
-from typing import Counter, Tuple, List, Dict
+from typing import Tuple, List, Dict
 import yaml
 import numpy as np
 import time
@@ -42,6 +42,7 @@ from pyworkflow.utils import cyanStr, Message, redStr, yellowStr
 from pwem.protocols import EMProtocol
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import TiltSeries, TiltImage, SetOfTiltSeries
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TsInputCursor
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +102,7 @@ class outputObjects(Enum):
     failedTiltSeries = SetOfTiltSeries()
 
 
-class ProtExclViewFilter(EMProtocol, ProtStreamingBase):
+class ProtExclViewFilter(EMProtocol, ProtStreamingBase, TomoStreamingBase):
     """
     This protocol allows to filter a set of aligned tilt series according to a set of parameter as they are:
      * Maximum allowed shift after the tilt series alignment
@@ -294,32 +295,39 @@ class ProtExclViewFilter(EMProtocol, ProtStreamingBase):
         self.sRate = inTsSet.getSamplingRate()
         self.readingOutput()
 
+        cursor = TsInputCursor()
         while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
-
-            # In the if statement below, Counter is used because in the tsId comparison the order doesn't matter
-            # but duplicates do. With a direct comparison, the closing step may not be inserted because of the order:
-            # ['ts_a', 'ts_b'] != ['ts_b', 'ts_a'], but they are the same with Counter.
-            if not inTsSet.isStreamOpen() and Counter(self.itemTsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
+            if self._streamingMustStop():
+                logger.info(yellowStr('The run is over, no more tilt series will be filtered.'))
                 break
+            # Read before discovering: once the producer is closed, this poll sees everything it holds
+            inputClosed = not inTsSet.isStreamOpen()
+            with self._lock:
+                self._refreshEmptyPendingTs(inTsSet, cursor)
+                # Closed and complete: everything the producer declares has been seen
+                inputComplete = self._discoverTs(inTsSet, cursor, set(self.itemTsIdReadList), inputClosed)
 
-            nonProcessedTsIds = inTsIds - set(self.itemTsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
+            # Pending until it has tilt images
+            for tsId in sorted(tsId for tsId, (_, size) in cursor.pending.items() if size > 0):
+                del cursor.pending[tsId]
+                # Only persistable arguments: Continue rebuilds the step from them
                 excId = self._insertFunctionStep(self.excludeViewFilteringStep,
-                                                 ts,
+                                                 tsId,
                                                  prerequisites=[],
                                                  needsGPU=False)
                 closeSetStepDeps.append(excId)
                 logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
                 self.itemTsIdReadList.append(tsId)
+
+            if inputComplete:
+                # What is left has no tilt images to filter
+                if cursor.pending:
+                    logger.info(yellowStr(f'Tilt series without tilt images: {sorted(cursor.pending)}'))
+                logger.info(cyanStr('Input set closed.\n'))
+                self._insertFunctionStep(self.closeOutputSetsStep,
+                                         prerequisites=closeSetStepDeps,
+                                         needsGPU=False)
+                break
 
             time.sleep(10)
             if inTsSet.isStreamOpen():
@@ -366,12 +374,14 @@ class ProtExclViewFilter(EMProtocol, ProtStreamingBase):
             self.minEntropyVal = self.getAttribValue(MIN_ENTROPY)
             self.minEdgeEnergyVal = self.getAttribValue(MIN_EDGE_ENERGY)
 
-    def excludeViewFilteringStep(self, ts: TiltSeries):
+    def excludeViewFilteringStep(self, tsId: str):
         try:
+            with self._lock:
+                ts = self._getInTsSet().getTiltSeriesFromTsId(tsId).clone()
             self._registerOutput(ts)
         except Exception as e:
             logger.error(
-                redStr(f'tsId = {ts.getTsId()} -> Unable to register the output with exception {e}. Skipping... '))
+                redStr(f'tsId = {tsId} -> Unable to register the output with exception {e}. Skipping... '))
             logger.error(traceback.format_exc())
 
     @retry_on_sqlite_lock(log=logger)
@@ -484,10 +494,12 @@ class ProtExclViewFilter(EMProtocol, ProtStreamingBase):
         return getattr(self, attribName).get()
 
     def readingOutput(self) -> None:
-        outTsSet = getattr(self, self._possibleOutputs.tiltSeries.name, None) or []
-        for item in outTsSet:
-            self.itemTsIdReadList.append(item.getTsId())
-        if outTsSet:
+        # Rejected tilt series are done too: they live in the failed output
+        for output in self._possibleOutputs:
+            outTsSet = getattr(self, output.name, None)
+            if outTsSet:
+                self.itemTsIdReadList.extend(outTsSet.getTSIds())
+        if self.itemTsIdReadList:
             self.info(cyanStr(f'TsIds processed: {self.itemTsIdReadList}'))
         else:
             self.info(cyanStr('No tilt-series have been processed yet'))
@@ -703,7 +715,8 @@ class ProtExclViewFilter(EMProtocol, ProtStreamingBase):
         Returns a dict keyed by acquisitionOrder with fields: is_dark, dark_z, local_ratio, brightness, p05/p50/p95.
         """
         window = self.darkWindowVal
-        ti_by_angle = list(ts.iterItems(orderBy=TiltImage.TILT_ANGLE_FIELD))
+        # Cloned: iterating may hand over the same object for every tilt image
+        ti_by_angle = [ti.clone() for ti in ts.iterItems(orderBy=TiltImage.TILT_ANGLE_FIELD)]
         n = len(ti_by_angle)
         angles = np.asarray([float(ti.getTiltAngle()) for ti in ti_by_angle], dtype=float)
 

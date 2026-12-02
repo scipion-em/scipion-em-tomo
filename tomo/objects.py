@@ -38,7 +38,6 @@ import math
 import os
 import threading
 from collections import OrderedDict
-from datetime import datetime
 import numpy as np
 import pwem.objects.data as data
 import pyworkflow.utils.path as path
@@ -410,9 +409,9 @@ class TiltSeriesBase(data.SetOfImages):
 
     def getFirstEnabledItem(self) -> typing.Union[TiltImage, None]:
         for item in self.iterItems():
-            ti = item.clone()
-            if ti.isEnabled():
-                return item
+            if item.isEnabled():
+                # Cloned: iterating again would overwrite the iterated object
+                return item.clone()
         raise Exception(f'tsId = {self.getTsId()} - No enabled items were found in the current tilt-series.')
 
 def tiltSeriesToString(tiltSeries):
@@ -1068,15 +1067,18 @@ class SetOfTiltSeriesBase(data.SetOfImages):
         """ Create the SetOfImages assigned to a class.
         If the file exists, it will load the Set.
         """
-        tsId = item.getTsId()
-        existingTsIds = self._getExistingTsIds()
-
-        if tsId in existingTsIds:
-            raise ValueError("Cannot insert TiltSeries. Duplicated TiltSeries with tsId = %s" % tsId)
-
+        self._validateNewItem(item)
         self._setItemMapperPath(item)
         data.EMSet._insertItem(self, item)
         item.write(properties=False)  # Set.write(self)
+
+    def _validateNewItem(self, item):
+        """ Refuse a tilt series whose tsId is already in this Set, and count it in otherwise. Storages whose
+        append does not go through _insertItem call it too. """
+        tsId = item.getTsId()
+        existingTsIds = self._getExistingTsIds()
+        if tsId in existingTsIds:
+            raise ValueError("Cannot insert TiltSeries. Duplicated TiltSeries with tsId = %s" % tsId)
         existingTsIds.add(tsId)
 
     def __getitem__(self, itemId):
@@ -1267,7 +1269,10 @@ class TiltSeriesDict:
         self.__inputSet = inputSet
         if inputSet is not None:
             self.__inputClosed = inputSet.isStreamClosed()
-        self.__lastCheck = None
+        # Highest input id read, and every id read: a check reads only what arrived since
+        self.__watermark = 0
+        self.__seenIds = set()
+        self.__terminal = None  # Created on first use, see _checkNewInput
         self.__finalCheck = False
         self.__newItemsCallback = newItemsCallback
         self.__doneItemsCallback = doneItemsCallback
@@ -1320,28 +1325,40 @@ class TiltSeriesDict:
         self._checkNewOutput()
 
     def _checkNewInput(self):
+        """ Register the input tilt series added since the last check.
+
+        The Set itself is refreshed and read above the highest id seen, so a check costs what arrived and
+        not the whole input. Once the producer is closed, ids that became visible below it are recovered.
+        """
         logging.debug("TiltSeriesDict._checkNewInput called.")
+        inputSet = self.__inputSet
+        inputSet.loadAllProperties()
+        # Read before listing: once closed, this check sees everything the producer holds
+        inputClosed = inputSet.isStreamClosed()
+        newItems = self._registerInput(inputSet.iterItems(where='id > %d' % self.__watermark))
+        if inputClosed and len(self.__seenIds) < inputSet.getSize():
+            from tomo.protocols.protocol_streaming_base import iterItemsByIds  # Here: the protocols import this module
+            lateIds = set(inputSet.getUniqueValues('id')) - self.__seenIds
+            newItems += self._registerInput(iterItemsByIds(inputSet, lateIds))
+        if inputClosed:
+            # Closed counts only once everything the producer declares has been seen
+            if self.__terminal is None:
+                from tomo.protocols.protocol_streaming_base import TerminalCheck  # Here: the protocols import this module
+                self.__terminal = TerminalCheck()
+            inputClosed = self.__terminal.isComplete(inputSet.getSize(), len(self.__seenIds), 'input tilt series')
+        self.__inputClosed = inputClosed
+        if newItems:
+            self.__newItemsCallback(newItems)
 
-        inputSetFn = self.__inputSet.getFileName()
-        mTime = datetime.fromtimestamp(os.path.getmtime(inputSetFn))
-        # if self.__lastCheck:
-        # print('Last check: %s, modification: %s'
-        #       % (pwutils.prettyTime(self.__lastCheck),
-        #          pwutils.prettyTime(mTime)))
-
-        if self.__lastCheck is None or self.__lastCheck <= mTime:
-            updatedSet = self.__inputSet.getClass()(filename=inputSetFn)
-            updatedSet.loadAllProperties()
-            newItems = []
-            for ts in updatedSet:
-                if not self.hasTs(ts.getTsId()):
-                    self.addTs(ts, includeTi=True)
-                    newItems.append(ts.getTsId())
-            self.__inputClosed = updatedSet.isStreamClosed()
-            updatedSet.close()
-            if newItems:
-                self.__newItemsCallback(newItems)
-        self.__lastCheck = datetime.now()
+    def _registerInput(self, tsIter):
+        newItems = []
+        for ts in tsIter:
+            self.__seenIds.add(ts.getObjId())
+            self.__watermark = max(self.__watermark, ts.getObjId())
+            if not self.hasTs(ts.getTsId()):
+                self.addTs(ts, includeTi=True)
+                newItems.append(ts.getTsId())
+        return newItems
 
     def _checkNewOutput(self):
         logger.debug("TiltSeriesDict._checkNewOutput")
@@ -2545,7 +2562,8 @@ class SetOfLandmarkModels(data.EMSet):
 
         # Check for tilt series in set with coincident tsId
         for ts in self.getSetOfTiltSeries().iterItems(where="_tsId=='%s'" % tsId):
-            lm.setTiltSeries(ts)
+            # Cloned: iterating again would overwrite the iterated object
+            lm.setTiltSeries(ts.clone())
 
         return lm
 
@@ -2555,7 +2573,8 @@ class SetOfLandmarkModels(data.EMSet):
         :param tsId: tilt-series ID to search the landmark model into the set."""
 
         for lm in self.iterItems(where="_tsId=='%s'" % tsId):
-            return lm
+            # Cloned: iterating again would overwrite the iterated object
+            return lm.clone()
 
     def getSetOfTiltSeries(self, pointer=False) -> SetOfTiltSeries:
         """ Return the set of tilt-series associated with this set of landmark models. """
@@ -3145,9 +3164,9 @@ class CTFTomoSeries(data.EMSet):
 
     def getFirstEnabledItem(self) -> typing.Union[CTFTomo, None]:
         for item in self.iterItems():
-            ti = item.clone()
-            if ti.isEnabled():
-                return item
+            if item.isEnabled():
+                # Cloned: iterating again would overwrite the iterated object
+                return item.clone()
         raise Exception(f'tsId = {self.getTsId()} - No enabled items were found in the current CTF.')
 
 
@@ -3239,30 +3258,30 @@ class SetOfCTFTomoSeries(data.EMSet):
 
     def _insertItem(self, item):
         """Insert one CTFTomoSeries only if its tsId is not already present."""
-        tsId = item.getTsId()
-        existingTsIds = self._getExistingCtfTsIds()
-
-        if tsId in existingTsIds:
-            raise ValueError("Cannot insert CTFTomoSeries. Duplicated CTFTomoSeries with tsId = %s" % tsId)
-
+        self._validateNewItem(item)
         self._setItemMapperPath(item)
         data.EMSet._insertItem(self, item)
         item.write(properties=False)
+
+    def _validateNewItem(self, item):
+        """Refuse a CTFTomoSeries whose tsId is already in this Set, and count it in otherwise. Storages whose
+        append does not go through _insertItem call it too."""
+        tsId = item.getTsId()
+        existingTsIds = self._getExistingCtfTsIds()
+        if tsId in existingTsIds:
+            raise ValueError("Cannot insert CTFTomoSeries. Duplicated CTFTomoSeries with tsId = %s" % tsId)
         existingTsIds.add(tsId)
 
     def __getitem__(self, itemId):
         """ Setup the mapper classes before returning the item. """
-        classItem = data.EMSet.__getitem__(self, itemId)
+        # Cloned: a later lookup or iteration would overwrite the object the Set handed over
+        classItem = data.EMSet.__getitem__(self, itemId).clone()
 
-        objId = None
-        for tiltSeries in self.getSetOfTiltSeries().iterItems(iterate=False):
-            if tiltSeries.getTsId() == classItem.getTsId():
-                objId = tiltSeries.getObjId()
+        tiltSeries = self._getTiltSeriesFromTsId(classItem.getTsId())
+        if tiltSeries is None:
+            raise Exception("Could not find tilt-series with tsId = %s" % classItem.getTsId())
 
-        if objId is None:
-            raise ("Could not find tilt-series with tsId = %s" % classItem.getTsId())
-
-        classItem.setTiltSeries(self.getSetOfTiltSeries()[objId])
+        classItem.setTiltSeries(tiltSeries)
 
         self._setItemMapperPath(classItem)
         return classItem
@@ -3289,8 +3308,12 @@ class SetOfCTFTomoSeries(data.EMSet):
     def _getTiltSeriesFromTsId(self, tsId):
         ts = self._idDict.get(tsId, None)
         if ts is None:
-            self._idDict = {ts.getTsId(): ts.clone() for ts in self.getSetOfTiltSeries()}
-            ts = self._idDict.get(tsId, None)
+            # Only the missing one: reading every tilt series on each miss costs, in streaming, the whole input
+            # for each new CTF
+            ts = self.getSetOfTiltSeries()[{TiltSeries.TS_ID_FIELD: tsId}]
+            if ts is not None:
+                ts = ts.clone()
+                self._idDict[tsId] = ts
         return ts
 
     def getTSIds(self):

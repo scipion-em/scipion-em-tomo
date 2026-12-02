@@ -43,6 +43,7 @@ from pyworkflow.utils import cyanStr, yellowStr, removeBaseExt, redStr, magentaS
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.convert.mdoc import MDoc, TiltMetadata
 from tomo.objects import SetOfTiltSeries, TiltSeries, TiltImage, TomoAcquisition
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TerminalCheck, iterItemsByIds
 from pwem.objects.data import Micrograph
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,7 @@ OUT_TS_SET = "tiltSeries"
 MC_EVEN_ODD_ATTRIBUTE = '_mcEvenOddMics'
 
 
-class ProtComposeTS(EMProtocol, ProtStreamingBase):
+class ProtComposeTS(EMProtocol, ProtStreamingBase, TomoStreamingBase):
     """ Compose in streaming a set of tilt series based on a set of micrographs and mdoc files.
     A time parameter is available for the streaming behaviour: Time to next tilt
     """
@@ -63,8 +64,14 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
         super().__init__(**args)
         self.time4NextTS_current = time.time()
         self.processedMdocs = set()
-        self.processedIds = []
+        self.processedIds = set()
         self.listOfMics = None
+        # Input micrographs seen but not composed yet, and the highest id read so far
+        self._pendingMics = {}
+        self._micsWatermark = 0
+        # Whether the input is closed and every micrograph it declares has been seen
+        self._micsComplete = False
+        self._micsTerminal = TerminalCheck()
         self.inMicsAcq = None
         self.sRate = None
 
@@ -157,23 +164,44 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
         inputSet = self.getInMics()
         self.sRate = inputSet.getSamplingRate()
         self.inMicsAcq = inputSet.getAcquisition()
+        # The output is the durable record of what is done: on Continue, nothing published is composed again
+        outTsSet = getattr(self, OUT_TS_SET, None)
+        publishedTsIds = set(outTsSet.getTSIds()) if outTsSet else set()
 
+        scheduledTsIds = {}  # {tsId: mdoc file it is composed from}
         while True:
-            mdocList = self.findMdocs()          
-            if not inputSet.isStreamOpen() and self.processedMdocs == set(mdocList):
+            if self._streamingMustStop():
+                logger.info(yellowStr('The run is over, no more tilt series will be composed.'))
+                break
+            # Read before discovering: once the producer is closed, this poll sees everything it holds
+            inputClosed = not inputSet.isStreamOpen()
+            mdocList = self.findMdocs()
+            self.processedMdocs.update(mdoc for mdoc in mdocList if MDoc.normalizeTSId(mdoc)[0] in publishedTsIds)
+            with self._lock:
+                self._discoverInMics(inputSet, inputClosed)
+            # Pending mdocs only: one removed from disk once processed must not keep the run polling
+            if self._micsComplete and self.processedMdocs.issuperset(mdocList):
                 logger.info(cyanStr('Input set closed.'))
                 self._insertFunctionStep(self.closeOutputSetsStep,
                                          prerequisites=closeSetStepDeps,
                                          needsGPU=False)
                 break
 
-            self.listOfMics = [mic.clone() for mic in inputSet.iterItems() if mic.getObjId() not in self.processedIds]
+            self.listOfMics = list(self._pendingMics.values())
             nonProcessedMdocs = [mdoc for mdoc in mdocList if mdoc not in self.processedMdocs]
             if nonProcessedMdocs:
                 logger.info(cyanStr(f'List of mdocs available to compose: {nonProcessedMdocs}'))
             for mdocFn in nonProcessedMdocs:
+                tsId = MDoc.normalizeTSId(mdocFn)[0]
+                if tsId in scheduledTsIds:
+                    # Two mdoc files can name the same tilt series (e.g. one kept aside next to the one in use):
+                    # composing both would publish it twice and write the stack of the first with the second
+                    logger.info(yellowStr(f'{mdocFn} gives the same tsId ({tsId}) as {scheduledTsIds[tsId]}: '
+                                          f'skipping it. Use the exclusion words to choose which one to compose.'))
+                    self.processedMdocs.add(mdocFn)
+                    continue
                 matchOk, failedTs, mdoc, tiltMdSorted, micsSorted = self._isMdocOk(mdocFn)
-                if failedTs or (not matchOk and not inputSet.isStreamOpen()):
+                if failedTs or (not matchOk and self._micsComplete):
                     # If failedTs --> The tilt-series won't be considered anymore to generate the steps
                     # If not matchOk and the input set is closed, that mdoc will be considered as processed
                     # to avoid neverending executions in case of more mdocs than files are present in the
@@ -184,15 +212,16 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
                     # The tilt-series will not be discarded because there may be data
                     # still pending to come
                     continue
+                # Only persistable arguments: Continue rebuilds the step from them
                 cTsPid = self._insertFunctionStep(self.composeTsStep,
-                                                  mdoc,
-                                                  tiltMdSorted,
-                                                  micsSorted,
+                                                  mdocFn,
+                                                  [mic.getObjId() for mic in micsSorted],
                                                   prerequisites=[],
                                                   needsGPU=False)
                 closeSetStepDeps.append(cTsPid)
                 logger.info(cyanStr(f"Steps created for mdoc file = {mdocFn}"))
                 self.processedMdocs.add(mdocFn)
+                scheduledTsIds[tsId] = mdocFn
 
             time.sleep(10)
             if inputSet.isStreamOpen():
@@ -200,14 +229,22 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
                     inputSet.loadAllProperties()  # refresh status for the streaming
 
     @retry_on_sqlite_lock(log=logger)
-    def composeTsStep(self,
-                      mdoc: MDoc,
-                      tiltMd: Tuple[TiltMetadata],
-                      mics: Tuple[Micrograph]):
+    def composeTsStep(self, mdocFn: str, micIds: List[int]):
+        tsId = MDoc.normalizeTSId(mdocFn)[0]
+        with self._lock:
+            outTsSet = getattr(self, OUT_TS_SET, None)
+            if outTsSet and tsId in outTsSet.getTSIds():
+                # Published by a previous execution of this step, e.g. before a Continue: its stack is not rewritten
+                logger.info(cyanStr(f'tsId = {tsId} - already in the output, skipping.'))
+                return
         try:
+            errorMsg, mdoc = self.readMdocContents(mdocFn)
+            if errorMsg:
+                raise Exception(errorMsg)
+            tiltMd, mics = self._pairTilts(mdoc.getTiltsMetadata(), self._loadInMics(micIds))
             self.generateOutTs(mdoc, tiltMd, mics)
         except Exception as e:
-            logger.error(redStr(f'tsId = {mdoc.getTsId()} - the output generation '
+            logger.error(redStr(f'tsId = {MDoc.normalizeTSId(mdocFn)[0]} - the output generation '
                                 f'failed with the exception {e}. '
                                 f'Skipping...'))
             logger.error(traceback.format_exc())
@@ -232,6 +269,48 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
 
     def getInMics(self) -> SetOfMicrographs:
         return self.getInMicsPointer().get()
+
+    def _discoverInMics(self, inputSet: SetOfMicrographs, producerClosed: bool):
+        """Add to the pending micrographs only the ones not read yet.
+
+        The input is read above the highest id seen, so a poll costs the new micrographs and not the
+        whole history. Once the producer is closed, ids that became visible below it are recovered, and the
+        input counts as complete (self._micsComplete) only when every micrograph it declares has been seen.
+        """
+        for micId in self.processedIds.intersection(self._pendingMics):
+            del self._pendingMics[micId]
+        for mic in inputSet.iterItems(where='id > %d' % self._micsWatermark):
+            self._pendingMics[mic.getObjId()] = mic.clone()
+        self._micsWatermark = max(self._pendingMics, default=self._micsWatermark)
+        if not producerClosed:
+            self._micsComplete = False
+            return
+        knownIds = self.processedIds.union(self._pendingMics)
+        if len(knownIds) < inputSet.getSize():
+            lateIds = sorted(set(inputSet.getUniqueValues('id')) - knownIds)
+            for mic in self._loadInMics(lateIds):
+                self._pendingMics[mic.getObjId()] = mic
+        knownCount = len(self.processedIds.union(self._pendingMics))
+        self._micsComplete = self._micsTerminal.isComplete(inputSet.getSize(), knownCount, 'input micrographs')
+
+    def _loadInMics(self, micIds: List[int]) -> List[Micrograph]:
+        """The input micrographs behind micIds, in that order, without reading the whole Set."""
+        with self._lock:
+            micsDict = {mic.getObjId(): mic.clone() for mic in iterItemsByIds(self.getInMics(), micIds)}
+        missingIds = [micId for micId in micIds if micId not in micsDict]
+        if missingIds:
+            raise Exception(f'Input micrographs not found: {missingIds}')
+        return [micsDict[micId] for micId in micIds]
+
+    @staticmethod
+    def _pairTilts(tiltsMdList: List[TiltMetadata], mics: List[Micrograph]) \
+            -> Tuple[Tuple[TiltMetadata], Tuple[Micrograph]]:
+        """The mdoc tilts that have a micrograph, paired with it by file name and sorted by angle."""
+        micsBNamesDict = {removeBaseExt(mic.getMicName()): mic for mic in mics}
+        pairs = [(tiltMd, micsBNamesDict[removeBaseExt(tiltMd.getAngleMovieFile())]) for tiltMd in tiltsMdList
+                 if removeBaseExt(tiltMd.getAngleMovieFile()) in micsBNamesDict]
+        pairs.sort(key=lambda x: float(x[0].getTiltAngle()))
+        return tuple(zip(*pairs)) if pairs else ((), ())
 
     def _isMdocOk(self, mdocFn: str) \
             -> Tuple[bool, bool, Optional[MDoc], Optional[Tuple[TiltMetadata]], Optional[Tuple[Micrograph]]]:
@@ -329,26 +408,18 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
         mdocFn = mdoc.getFileName()
         tiltsMdList = mdoc.getTiltsMetadata()
         nTilts = len(tiltsMdList)
-        inMicsSet = self.getInMics()
 
-        micsBNamesDict = {removeBaseExt(mic.getMicName()): mic for mic in self.listOfMics}
-        tiltsMdListFiltered = []
-        micsFilteredList = []
-        for tiltMd in tiltsMdList:
-            micNameFromMdoc = removeBaseExt(tiltMd.getAngleMovieFile())
-            if micNameFromMdoc in micsBNamesDict.keys():
-                tiltsMdListFiltered.append(tiltMd)
-                micsFilteredList.append(micsBNamesDict[micNameFromMdoc])
-
-        nMicsMatched = len(tiltsMdListFiltered)
-        if nMicsMatched < nTilts and inMicsSet.isStreamOpen():
+        tiltsMdSorted, micsSorted = self._pairTilts(tiltsMdList, self.listOfMics)
+        nMicsMatched = len(tiltsMdSorted)
+        # Until every micrograph the input declares is seen, a missing tilt may still arrive
+        if nMicsMatched < nTilts and not self._micsComplete:
             logger.info(cyanStr(f"{mdocFn} -> {nTilts - nMicsMatched} micrographs are not yet available "
                                 f"to compose the TiltSeries. Waiting for the tilts to compose..."))
             logger.info(cyanStr(f'Tilts on the mdoc file: {nTilts}'))
             logger.info(cyanStr(f'Motion-corrected tilts found: {nMicsMatched}'))
             return False, False, None, None
 
-        if not inMicsSet.isStreamOpen():
+        if self._micsComplete:
             percentTiltsAvailable = int(100 * nMicsMatched / nTilts)
             percentTiltsReq = self.percentTiltsRequired.get()
             logger.info(cyanStr(f'Percent tilts available: {percentTiltsAvailable}'))
@@ -364,10 +435,6 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
                 return False, True, None, None
 
         logger.info(cyanStr(f'Micrographs matched for the mdoc file: {nMicsMatched}'))
-        # Ensure the tilt metadata list is sorted by angle
-        zippedLists = list(zip(tiltsMdListFiltered, micsFilteredList))
-        zippedLists.sort(key=lambda x: float(x[0].getTiltAngle()), reverse=False)
-        tiltsMdSorted, micsSorted = zip(*zippedLists)
         return True, False, tiltsMdSorted, micsSorted
 
     def _getTiltAxisAngle(self, mdoc: MDoc) -> float:
@@ -419,47 +486,50 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase):
 
         # COMPOSE THE TILT-SERIES ---------------------------------------------------------
         logger.info(cyanStr(f'{tsId} - composing the tilt series...'))
+        # Every tilt image is built before anything is published: a failure here leaves the
+        # tilt series out of the output, so Continue composes it again instead of keeping it partial
+        acq = self._genTomoAcquisition(mdoc, tiltsMd)
+        tiltImages = []
+        minAngle = 999
+        maxAngle = -999
+        initialDose = 999
+        accumDose = -999
+        for index, (tiltMd, mic) in enumerate(zip(tiltsMd, mics), start=1):
+            ti = TiltImage()
+            acqOrder = int(tiltMd.getAcqOrder())
+            tiltAngle = float(tiltMd.getTiltAngle())
+            ti.setTsId(tsId)
+            ti.setTiltAngle(tiltAngle)
+            ti.setIndex(index)
+            ti.setFileName(tsFn)
+            ti.setSamplingRate(self.sRate)
+            ti.setAcquisitionOrder(acqOrder)
+            ti.setOddEven([tsFnOdd, tsFnEven] if doEvenOdd else [])
+            # Acquisition
+            micAcq = mic.getAcquisition()
+            tiAcq = acq.clone()
+            # Initial and accumulated doses may be zero if the mdoc does not contain the data
+            # needed to calculate it.
+            inDose = max(tiltMd.getIncomingDose(), micAcq.getDosePerFrame() * (acqOrder - 1))
+            cumDose = max(tiltMd.getAccumDose(), micAcq.getDosePerFrame() * acqOrder)
+            tiAcq.setDoseInitial(inDose)
+            tiAcq.setAccumDose(cumDose)
+            ti.setAcquisition(tiAcq)
+            tiltImages.append(ti)
+            # Update the values needed for the acquisition of the tilt-series
+            minAngle = min(tiltAngle, minAngle)
+            maxAngle = max(tiltAngle, maxAngle)
+            initialDose = min(inDose, initialDose)
+            accumDose = max(cumDose, accumDose)
+
         with self._lock:
-            acq = self._genTomoAcquisition(mdoc, tiltsMd)
             tsSet = self._getOutputTsSet()
             ts = TiltSeries(tsId=tsId)
             tsSet.setAcquisition(acq)
             tsSet.append(ts)
-
-            index = 1
-            minAngle = 999
-            maxAngle = -999
-            initialDose = 999
-            accumDose = -999
-            for tiltMd, mic in zip(tiltsMd, mics):
-                ti = TiltImage()
-                acqOrder = int(tiltMd.getAcqOrder())
-                tiltAngle = float(tiltMd.getTiltAngle())
-                ti.setTsId(tsId)
-                ti.setTiltAngle(tiltAngle)
-                ti.setIndex(index)
-                ti.setFileName(tsFn)
-                ti.setSamplingRate(self.sRate)
-                ti.setAcquisitionOrder(acqOrder)
-                ti.setOddEven([tsFnOdd, tsFnEven] if doEvenOdd else [])
-                # Acquisition
-                micAcq = mic.getAcquisition()
-                tiAcq = acq.clone()
-                # Initial and accumulated doses may be zero if the mdoc does not contain the data
-                # needed to calculate it.
-                inDose = max(tiltMd.getIncomingDose(), micAcq.getDosePerFrame() * (acqOrder - 1))
-                cumDose = max(tiltMd.getAccumDose(), micAcq.getDosePerFrame() * acqOrder)
-                tiAcq.setDoseInitial(inDose)
-                tiAcq.setAccumDose(cumDose)
-                ti.setAcquisition(tiAcq)
+            for ti in tiltImages:
                 ts.append(ti)
-                self.processedIds.append(mic.getObjId())
-                index += 1
-                # Update the values needed for the acquisition of the tilt-series
-                minAngle = min(tiltAngle, minAngle)
-                maxAngle = max(tiltAngle, maxAngle)
-                initialDose = min(inDose, initialDose)
-                accumDose = max(cumDose, accumDose)
+            self.processedIds.update(mic.getObjId() for mic in mics)
 
             tsAcq = ts.getAcquisition()
             tsAcq.setDoseInitial(initialDose)

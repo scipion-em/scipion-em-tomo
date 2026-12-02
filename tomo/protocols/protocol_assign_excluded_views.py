@@ -118,11 +118,13 @@ class ProtAssignExcludedViews(EMProtocol):
         targetTs = self.targetTsDict[tsId]
         sourceTs = self.sourceTsDict.get(tsId, None)
         outTsSet = self._getOutputTsSet()
+        if len(outTsSet) and tsId in outTsSet.getTSIds():
+            # Published by a previous execution of this step, e.g. before a Continue
+            logger.info(cyanStr(f"tsId = {tsId} - already in the output, skipping."))
+            return
 
-        newTs = TiltSeries(tsId=tsId)
-        newTs.copyInfo(targetTs)
-        outTsSet.append(newTs)
-
+        # Every tilt image is built before anything is published
+        newTis = []
         if sourceTs:
             # Build acquisition order -> _enabled mapping from source
             sourceAcqMap = {ti.getAcquisitionOrder(): ti.isEnabled()
@@ -136,12 +138,16 @@ class ProtAssignExcludedViews(EMProtocol):
                 else:
                     # If no matching acqOrder in source, set to False (re-stacked case)
                     newTi.setEnabled(False)
-                newTs.append(newTi)
+                newTis.append(newTi)
         else:
             # Unmatched target TiltSeries: copy images unchanged
-            for tiTarget in targetTs.iterItems():
-                newTi = tiTarget.clone()
-                newTs.append(newTi)
+            newTis = [tiTarget.clone() for tiTarget in targetTs.iterItems()]
+
+        newTs = TiltSeries(tsId=tsId)
+        newTs.copyInfo(targetTs)
+        outTsSet.append(newTs)
+        for newTi in newTis:
+            newTs.append(newTi)
 
         newTs.setDim(targetTs.getDim())
         newTs.write()

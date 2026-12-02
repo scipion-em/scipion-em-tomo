@@ -27,6 +27,7 @@
 import logging
 from enum import Enum
 from os import remove
+from os.path import exists
 from typing import Union
 import mrcfile
 import numpy as np
@@ -216,11 +217,16 @@ class ProtTomoApplyTomoMask(EMProtocol):
                     remove(self._getSmoothedMaskFn(tsId))
 
     def createOutputStep(self, tsId: str):
-        if not (tsId in self.failedApixTsIds or tsId in self.failedDimsTsIds):
+        # The masked file is the durable record of success: the failure lists are lost on Continue
+        if not (tsId in self.failedApixTsIds or tsId in self.failedDimsTsIds) and exists(self._getResultFn(tsId)):
             with self._lock:
+                outputTomos = self._getOutTomos()
+                if len(outputTomos) and tsId in outputTomos.getTSIds():
+                    # Published by a previous execution of this step, e.g. before a Continue
+                    logger.info(cyanStr(f'tsId = {tsId}: already in the output, skipping.'))
+                    return
                 logger.info(cyanStr(f'tsId = {tsId}: registering the output...'))
                 currentTomo = self.tomosDict[tsId]
-                outputTomos = self._getOutTomos()
                 tomo = Tomogram()
                 tomo.copyInfo(currentTomo)
                 tomo.setFileName(self._getResultFn(tsId))

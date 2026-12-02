@@ -65,12 +65,6 @@ class ProtMeshFromSegmentation(EMProtocol):
         super().__init__(**kwargs)
         self.failedTsIds = []
 
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.itemTsIdReadList = []
-        self.failedItems = []
-
     # --------------------------- DEFINE param functions -----------------------
     def _defineParams(self, form):
         form.addSection(label='Input')
@@ -137,7 +131,7 @@ class ProtMeshFromSegmentation(EMProtocol):
                                            needsGPU=False)
             closeSetDeps.append(pId)
         self._insertFunctionStep(self.closeOutputSet,
-                                 prerequisites=[],
+                                 prerequisites=closeSetDeps,
                                  needsGPU=False)
 
     # --------------------------- STEPS functions ------------------------------
@@ -169,6 +163,14 @@ class ProtMeshFromSegmentation(EMProtocol):
 
             with self._lock:
                 outputMeshes = self._getOutputMeshes()
+                if len(outputMeshes):
+                    if next(outputMeshes.iterCoordinates(tomogram), None) is not None:
+                        # Published by a previous execution of this step, e.g. before a Continue
+                        logger.info(cyanStr(f'tsId = {tsId} -> mesh already in the output, skipping.'))
+                        return
+                    # Group ids tell the meshes apart: go on after the ones already published
+                    lastGroupId = max(outputMeshes.getUniqueValues(MeshPoint.GROUP_ID_ATTR))
+                    self.baseGroupId.set(max(self.baseGroupId.get(), lastGroupId + 1))
                 maskData = self._loadMask(mask)
 
                 if self.smoothMask:
@@ -205,7 +207,7 @@ class ProtMeshFromSegmentation(EMProtocol):
         inTomoMasks = self.inputMasks.get()
         inTomograms = self.inputTomograms.get()
         presentMaskTsIds = set(inTomoMasks.getTSIds())
-        presentTomoTsIds = set(inTomoMasks.getTSIds())
+        presentTomoTsIds = set(inTomograms.getTSIds())
         commonTsIds = presentMaskTsIds & presentTomoTsIds
         nonPresenTsIds = presentMaskTsIds ^ presentTomoTsIds
         if nonPresenTsIds:

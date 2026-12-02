@@ -28,7 +28,6 @@ import logging
 import time
 import traceback
 import typing
-from collections import Counter
 from enum import Enum
 from typing import List, Union, Dict
 import numpy as np
@@ -40,6 +39,7 @@ from pyworkflow.protocol import STEPS_PARALLEL, ProtStreamingBase, PointerParam
 from pyworkflow.utils import Message, cyanStr, redStr, yellowStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import SetOfTiltSeries, TiltSeries, TiltImage
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TsInputCursor
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class outputObjects(Enum):
     tiltSeries = SetOfTiltSeries
 
 
-class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase):
+class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase, TomoStreamingBase):
     """
     Assign the transformation matrices from an input set of tilt-series to a target one.
     """
@@ -97,44 +97,46 @@ class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase):
         self.readingOutput(outTsSet, tsSetFrom=False)
         self.sRateRatio = inTsSetTo.getSamplingRate() / inTsSetFrom.getSamplingRate()
 
+        cursorFrom, cursorTo = TsInputCursor(), TsInputCursor()
         while True:
-            with self._lock:
-                inTsIdsFrom = set(inTsSetFrom.getTSIds())
-                inTsIdsTo = set(inTsSetTo.getTSIds())
-                presentTsIds = inTsIdsFrom & inTsIdsTo
-
-            if ((not inTsSetFrom.isStreamOpen() and Counter(self.tsIdsReadFrom) == Counter(presentTsIds)) and
-                    (not inTsSetTo.isStreamOpen() and Counter(self.tsIdsReadTo) == Counter(presentTsIds))):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self.closeOutputSetsStep,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
+            if self._streamingMustStop():
+                logger.info(yellowStr('The run is over, no more alignments will be assigned.'))
                 break
+            # Read before discovering: once both producers are closed, this poll sees everything they hold
+            fromClosed, toClosed = not inTsSetFrom.isStreamOpen(), not inTsSetTo.isStreamOpen()
+            doneTsIds = set(self.tsIdsReadFrom)
+            with self._lock:
+                complete = []
+                for inSet, cursor, closed in ((inTsSetFrom, cursorFrom, fromClosed), (inTsSetTo, cursorTo, toClosed)):
+                    self._refreshEmptyPendingTs(inSet, cursor)
+                    # Closed and complete: everything the producer declares has been seen
+                    complete.append(self._discoverTs(inSet, cursor, doneTsIds, closed))
 
-            nonProcessedTsIdsFrom = inTsIdsFrom - set(self.tsIdsReadFrom)
-            nonProcessedTsIdsTo = inTsIdsTo - set(self.tsIdsReadTo)
-            tsFrom2ProcessDict = {tsId: ts.clone() for ts in inTsSetFrom.iterItems()
-                                  if (tsId := ts.getTsId()) in nonProcessedTsIdsFrom  # Only not processed tsIds (from)
-                                  and ts.getSize() > 0}  # Avoid processing empty TS
-            tsTo2ProcessDict = {tsId: ts.clone() for ts in inTsSetTo.iterItems()
-                                if (tsId := ts.getTsId()) in nonProcessedTsIdsTo  # Only not processed tsIds (to)
-                                and ts.getSize() > 0}  # Avoid processing empty TS
-
-            for tsId, tsFrom in tsFrom2ProcessDict.items():
-                tsTo = tsTo2ProcessDict.get(tsId, None)
-                if not tsTo:
-                    logger.info(yellowStr(f'tsId = {tsId} - no corresponding tsTo to tsFrom was found...'))
+            # Pending until both inputs hold it with tilt images
+            for tsId in sorted(cursorFrom.pending.keys() & cursorTo.pending.keys()):
+                if cursorFrom.pending[tsId][1] == 0 or cursorTo.pending[tsId][1] == 0:
                     continue
+                del cursorFrom.pending[tsId], cursorTo.pending[tsId]
+                # Only persistable arguments: Continue rebuilds the step from them
                 pId = self._insertFunctionStep(self.assignTrMatStep,
                                                tsId,
-                                               tsFrom,
-                                               tsTo,
                                                prerequisites=[],
                                                needsGPU=False)
                 closeSetStepDeps.append(pId)
                 logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
                 self.tsIdsReadFrom.append(tsId)
                 self.tsIdsReadTo.append(tsId)
+
+            if all(complete):
+                # What is left cannot be assigned: it is missing from one input or it has no tilt images
+                leftTsIds = cursorFrom.pending.keys() | cursorTo.pending.keys()
+                if leftTsIds:
+                    logger.info(yellowStr(f'Tilt series without alignment to assign: {sorted(leftTsIds)}'))
+                logger.info(cyanStr('Input set closed.\n'))
+                self._insertFunctionStep(self.closeOutputSetsStep,
+                                         prerequisites=closeSetStepDeps,
+                                         needsGPU=False)
+                break
 
             self.refreshStreaming(inTsSetFrom)
             self.refreshStreaming(inTsSetTo)
@@ -147,9 +149,12 @@ class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase):
                 inSet.loadAllProperties()  # refresh status for the streaming
 
     # --------------------------- STEPS functions ----------------------------
-    def assignTrMatStep(self, tsId: str, tsFrom: TiltSeries, tsTo: TiltSeries):
+    def assignTrMatStep(self, tsId: str):
         logger.info(cyanStr(f"tsId = {tsId} - assigning alignment..."))
         try:
+            with self._lock:
+                tsFrom = self.getInTsSetFrom().getTiltSeriesFromTsId(tsId).clone()
+                tsTo = self.getInTsSetTo().getTiltSeriesFromTsId(tsId).clone()
             self._registerOutput(tsId, tsFrom, tsTo)
         except Exception as e:
             logger.error(redStr(f'tsId = {tsId} -> failed: {e}'))
@@ -158,6 +163,14 @@ class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase):
     @retry_on_sqlite_lock(log=logger)
     def _registerOutput(self, tsId: str, tsFrom: TiltSeries, tsTo: TiltSeries):
         with self._lock:
+            # Manage the possible previously excluded views or previous ts re-stacking
+            matchingAcqOrders = self._getCommonAcqOrderInTsPair(tsFrom, tsTo)
+            fromTsAcqDict = {ti.getAcquisitionOrder(): ti.clone() for ti in tsFrom}
+            # Every tilt image is built before anything is published: a failure here leaves the
+            # tilt series out of the output, so Continue assigns it again instead of keeping it partial
+            newTis = [self._processTiltImage(tiTo.clone(), fromTsAcqDict, matchingAcqOrders)
+                      for tiTo in tsTo.iterItems(orderBy=TiltImage.TILT_ANGLE_FIELD)]
+
             outTsSet = self.getOutTsSet()
             newTs = TiltSeries(tsId=tsId)
             newTs.copyInfo(tsTo)
@@ -166,13 +179,7 @@ class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase):
             fromTsTAx = tsFrom.getAcquisition().getTiltAxisAngle()
             newTs.getAcquisition().setTiltAxisAngle(fromTsTAx)
             outTsSet.append(newTs)
-
-            # Manage the possible previously excluded views or previous ts re-stacking
-            matchingAcqOrders = self._getCommonAcqOrderInTsPair(tsFrom, tsTo)
-            fromTsAcqDict = {ti.getAcquisitionOrder(): ti.clone() for ti in tsFrom}
-
-            for tiTo in tsTo.iterItems(orderBy=TiltImage.TILT_ANGLE_FIELD):
-                newTi = self._processTiltImage(tiTo, fromTsAcqDict, matchingAcqOrders)
+            for newTi in newTis:
                 newTs.append(newTi)
 
             newTs.setDim(tsTo.getDim())
@@ -238,8 +245,7 @@ class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase):
             else:
                 tsIdList = self.tsIdsReadTo
                 inObjStr = 'tsTo'
-            for item in outSet:
-                tsIdList.append(item.getTsId())
+            tsIdList.extend(outSet.getTSIds())
             self.info(cyanStr(f'{inObjStr}: items processed {tsIdList}'))
         else:
             self.info(cyanStr('No items have been processed yet'))
