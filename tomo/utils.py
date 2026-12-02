@@ -421,36 +421,25 @@ def scaleTrMatrixShifts(inTrMatrix, scaleFactor):
     return inTrMatrix
 
 
-def getCommonTsAndCtfElements(ts: TiltSeries, ctfTomoSeries: CTFTomoSeries, onlyEnabled: bool = True) -> Set[int]:
-    """Given a tilt-series and a CTFTomoSeries, it finds the common elements present and enabled in both sets, and
-    returns a list with the corresponding acquisition orders or indices, if acquisition order is not present in the
-    CTFTomoSeries introduced (old versions, backwards compatibility). By default, it takes the common active elements,
-    but it may take common elements no matter if they're enabled or not by setting the input onlyEnabled to False.
-    """
-    # Attribute _acqOrder was recently added to CTFTomo, so it will be used to discriminate
-    ctfTomoSeries._getMapper()  # Avoid finding closed mappers when combining cached sets of sets (TS, CTF) and
-    # calls to getFirstItem(). The second closes the first and so on
-    firstCtfTomo = ctfTomoSeries.getFirstItem()
-    acqOrder = getattr(firstCtfTomo, CTFTomo.ACQ_ORDER_FIELD, None)
-    if acqOrder:
-        msgStr = 'acquisition order'
-        if onlyEnabled:
-            tsAcqOrderSet = {ti.getAcquisitionOrder() for ti in ts if ti.isEnabled()}
-            ctfAcqOrderSet = {ctf.getAcquisitionOrder() for ctf in ctfTomoSeries if ctf.isEnabled()}
-        else:
-            tsAcqOrderSet = {ti.getAcquisitionOrder() for ti in ts}
-            ctfAcqOrderSet = {ctf.getAcquisitionOrder() for ctf in ctfTomoSeries}
-    else:
-        msgStr = 'index'
-        if onlyEnabled:
-            tsAcqOrderSet = {ti.getIndex() for ti in ts if ti.isEnabled()}
-            ctfAcqOrderSet = {ctf.getIndex() for ctf in ctfTomoSeries if ctf.isEnabled()}
-        else:
-            tsAcqOrderSet = {ti.getIndex() for ti in ts}
-            ctfAcqOrderSet = {ctf.getIndex() for ctf in ctfTomoSeries}
+def getPresentAcqOrdersTsAndCtf(ts: TiltSeries, ctfSeries: CTFTomoSeries) -> List[int]:
+    """ Return the acquisition orders of views that are enabled in both
+    the TiltSeries and the CTFTomoSeries.
 
-    logger.debug(f'getCommonTsAndCtfElements: tsId = {ts.getTsId()}, matching used field is {msgStr}')
-    return tsAcqOrderSet & ctfAcqOrderSet
+    :param ts: TiltSeries object
+    :param ctfSeries: CTFTomoSeries object
+    :return: set of int with the common enabled acquisition orders
+    """
+    enabledCtfAcqOrders = {
+        ctf.getAcquisitionOrder()
+        for ctf in ctfSeries.iterItems()
+        if ctf.isEnabled()
+    }
+
+    return sorted(
+        tiAcqOrder
+        for ti in ts.iterItems()
+        if ti.isEnabled() and (tiAcqOrder := ti.getAcquisitionOrder()) in enabledCtfAcqOrders
+    )
 
 
 def genDefocusFileFromScipion(inCtf: CTFTomoSeries,
@@ -458,7 +447,7 @@ def genDefocusFileFromScipion(inCtf: CTFTomoSeries,
                               defocusFilePath: str,
                               onlyEnabled: bool = True) -> None:
     logger.info(cyanStr("Defocus file generated from defocus attributes."))
-    presentAcqOrders = getCommonTsAndCtfElements(inTs, inCtf, onlyEnabled=onlyEnabled)
+    presentAcqOrders = getPresentAcqOrdersTsAndCtf(inTs, inCtf)
     tiDict = {acqOrder: ti.clone() for ti in inTs.iterItems()
               if (acqOrder := ti.getAcquisitionOrder()) in presentAcqOrders}
     ctfDict = {acqOrder: ctfTomo.clone() for ctfTomo in inCtf.iterItems()
