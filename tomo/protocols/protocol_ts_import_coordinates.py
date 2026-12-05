@@ -25,6 +25,9 @@
 # *
 # **************************************************************************
 
+import os
+import re
+
 import pyworkflow.protocol.params as params
 from pyworkflow.object import Set
 
@@ -78,7 +81,7 @@ class ProtImportTiltSeriesCoordinates(ProtTomoImportFiles):
 
         elif self.getImportFrom() == IMPORT_FROM_TXT:
             for ts in self.inputSetOfTiltSeries.get():
-                self._insertFunctionStep(self.importCoordinatesStep,
+                self._insertFunctionStep(self.importCoordinatesFromTxtStep,
                                          ts.getObjId())
 
         self._insertFunctionStep(self.createOutputStep)
@@ -92,9 +95,10 @@ class ProtImportTiltSeriesCoordinates(ProtTomoImportFiles):
 
         self.getOutputSetOfTiltSeriesCoordinates(self.inputSetOfTiltSeries.get())
 
-        for coordFilePath in self.fileList:
-            if tsId in coordFilePath:
-                break
+        coordFilePath = self._getCoordFile(tsId)
+        if coordFilePath is None:
+            self.warning(f'tsId = {tsId} - no coordinates file found, skipping it.')
+            return
 
         coordList, xDim, yDim = imodUtils.format3DCoordinatesList(coordFilePath)
 
@@ -116,9 +120,10 @@ class ProtImportTiltSeriesCoordinates(ProtTomoImportFiles):
 
         self.getOutputSetOfTiltSeriesCoordinates(self.inputSetOfTiltSeries.get())
 
-        for coordFilePath in self.fileList:
-            if tsId in coordFilePath:
-                break
+        coordFilePath = self._getCoordFile(tsId)
+        if coordFilePath is None:
+            self.warning(f'tsId = {tsId} - no coordinates file found, skipping it.')
+            return
 
         coordList = self.format3DCoordinatesList(coordFilePath)
 
@@ -141,6 +146,18 @@ class ProtImportTiltSeriesCoordinates(ProtTomoImportFiles):
         self._store()
 
     # ------------------ UTILS functions --------------------------------------
+    def _getCoordFile(self, tsId):
+        """The file holding the coordinates of tsId: the one whose name holds it as a whole word, so TS_1 does not
+        take the file of TS_10. A file named exactly after it wins; a match in the folders is the last resort."""
+        wholeWord = re.compile(r'(?<![A-Za-z0-9])%s(?![A-Za-z0-9])' % re.escape(tsId))
+        inName = [fn for fn in self.fileList if wholeWord.search(os.path.basename(fn))]
+        for fn in inName:
+            if os.path.splitext(os.path.basename(fn))[0] == tsId:
+                return fn
+        if inName:
+            return inName[0]
+        return next((fn for fn in self.fileList if wholeWord.search(fn)), None)
+
     def getImportFrom(self):
         importFrom = self._getImportChoices()[self.importFrom.get()]
 

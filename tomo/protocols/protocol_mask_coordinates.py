@@ -94,18 +94,24 @@ class ProtMaskCoordinates(EMProtocol, ProtTomoBase):
         inputCoordinates3d = self._getInputCoordinates()
         outputCoordinates: SetOfCoordinates3D = getattr(self, COORDINATES)
         tomogram: Tomogram = inputCoordinates3d.getPrecedent(tsId)
+        if len(outputCoordinates) and next(outputCoordinates.iterCoordinates(tomogram), None) is not None:
+            # Published by a previous execution of this step, e.g. before a Continue
+            self.info(f'tsId = {tsId} - coordinates already in the output, skipping.')
+            return
         segmentation = self._getInputSegmentation(tsId)
-        
+
+        # Every coordinate is selected before anything is published
+        kept = []
         if segmentation is not None:
             mask = self._calculateMask(segmentation)
-            
-            for item in inputCoordinates3d.iterCoordinates(tomogram):
-                if self._checkCoordinate(item, mask):
-                    outputCoordinates.append(item)
-        
+            kept = [item.clone() for item in inputCoordinates3d.iterCoordinates(tomogram)
+                    if self._checkCoordinate(item, mask)]
+
         elif not self.excludeUnsegmented:
-            for item in inputCoordinates3d.iterCoordinates(tomogram):
-                outputCoordinates.append(item)
+            kept = [item.clone() for item in inputCoordinates3d.iterCoordinates(tomogram)]
+
+        for item in kept:
+            outputCoordinates.append(item)
 
     def closeOuputStep(self):
         self._closeOutputSet()

@@ -25,6 +25,7 @@
 # **************************************************************************
 
 from pyworkflow import BETA
+from pyworkflow.utils import cleanPath
 import pyworkflow.protocol.params as params
 from pwem.protocols import EMProtocol
 
@@ -88,6 +89,8 @@ class ProtProjectCoordinates(EMProtocol, ProtTomoBase):
         for tiltSeries in inputTiltSeries:
             tsId = tiltSeries.getTsId()
             where = '%s="%s"' % (Coordinate3D.TOMO_ID_ATTR, tsId)
+            # addLandmark appends: a file left by an earlier attempt would get its landmarks twice
+            cleanPath(self._getExtraPath(tsId + '.sfid'))
             landmarkModel = LandmarkModel(
                 tsId=tsId,
                 fileName=self._getExtraPath(tsId + '.sfid'),

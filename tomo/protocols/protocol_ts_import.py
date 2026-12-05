@@ -343,9 +343,6 @@ class ProtImportTsBase(ProtTomoImportFiles):
                 tsObj.setAnglesCount(len(tiltSeriesList))
                 self.setItemExtraAttributes(tsObj)
 
-                # we need this to set mapper before adding any item
-                outputSet.append(tsObj)
-
                 if self.MDOC_DATA_SOURCE:
                     accumDoseList = self.accumDoses[ts]
                     incomingDoseList = self.incomingDose[ts]
@@ -359,7 +356,9 @@ class ProtImportTsBase(ProtTomoImportFiles):
                 tiltAngles =  [float(tiData[2]) for tiData in tiltSeriesList]
                 accumDoseTs = 0
                 tiltAngles = sorted(tiltAngles)
-                tsAcq = tsObj.getAcquisition().clone()
+                # The acquisition the tilt series takes from the output when appended to it
+                inheritsAcq = outputSet.hasAcquisition() and not tsObj.hasAcquisition()
+                tsAcq = (setAcq if inheritsAcq else tsObj.getAcquisition()).clone()
                 maxTilt = tiltAngles[-1]
                 minTilt = tiltAngles[0]
                 step = round(mean([tiltAngles[i + 1] - tiltAngles[i] for i in range(len(tiltAngles) - 1)]))
@@ -424,10 +423,16 @@ class ProtImportTsBase(ProtTomoImportFiles):
                     tiltSeriesObjList.sort(key=lambda x: x.getTiltAngle(),
                                            reverse=False)
 
+                # Every tilt image is built and read before anything is published: a failure up to here
+                # leaves the tilt series out of the output instead of keeping it empty or half filled
+                tsObjFirstItem = tiltSeriesObjList[0]
+                tsObjFirstItem.getDim()
+
+                # we need this to set mapper before adding any item
+                outputSet.append(tsObj)
                 for ti in tiltSeriesObjList:
                     tsObj.append(ti)
 
-                tsObjFirstItem = tsObj.getFirstItem()
                 origin.setShifts(-tsObjFirstItem.getXDim() / 2 * samplingRate,
                                  -tsObjFirstItem.getYDim() / 2 * samplingRate,
                                  0)

@@ -39,6 +39,9 @@ class ProtTsProcess(EMProtocol, ProtTomoBase):
     and produce tilt-series as output. This class will contain some common
     functionality about the steps execution (also in streaming) and
     the output generation.
+
+    New streaming protocols should rather build on ProtStreamingBase with the helpers of
+    protocol_streaming_base.TomoStreamingBase, which keep their state resumable on Continue.
     """
     stepsExecutionMode = STEPS_PARALLEL
 
