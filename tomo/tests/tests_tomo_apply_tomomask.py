@@ -34,6 +34,8 @@ from tomo.objects import SetOfTomograms
 from tomo.protocols import ProtImportTomograms, ProtImportTomomasks
 from tomo.protocols.protocol_tomo_apply_tomomask import ApplyTomoMaskFormParams, ProtTomoApplyTomoMask
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from tomo.objects import Tomogram, SetOfTomoMasks, TomoMask
+from tomo.tests.protocol_test_utils import SyntheticInputsTest
 from tomo.tests import EMD_10439, DataSetEmd10439
 
 
@@ -158,3 +160,43 @@ class TestApplyTomoMask(TestBaseCentralizedLayer):
         self.checkTomos(maskedTomos)
 
 
+class TestApplyTomoMaskSteps(SyntheticInputsTest):
+    """The output registration can run again, as Continue does, and only publishes masked tomograms."""
+
+    def _newProtocol(self, tomoShapes, maskShapes):
+        prot = self.proj.newProtocol(ProtTomoApplyTomoMask)
+        getattr(prot, ApplyTomoMaskFormParams.IN_TOMO_SET.value).copy(
+            self._volumeSet('tomograms', SetOfTomograms, Tomogram, tomoShapes, value=2.0))
+        getattr(prot, ApplyTomoMaskFormParams.IN_MASK_SET.value).copy(
+            self._volumeSet('masks', SetOfTomoMasks, TomoMask, maskShapes))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot._initialize()
+        return prot
+
+    def _published(self, prot):
+        outTomos = getattr(prot, prot._possibleOutputs.maskedTomograms.name, None)
+        return sorted(tomo.getTsId() for tomo in outTomos) if outTomos else []
+
+    def testARepeatedRegistrationPublishesTheTomogramOnce(self):
+        prot = self._newProtocol({'TS_01': (4, 8, 8)}, {'TS_01': (4, 8, 8)})
+        prot.processMaskStep('TS_01')
+        prot.applyMaskStep('TS_01')
+
+        # The step published and is run again (it was not marked as finished before a crash)
+        prot.createOutputStep('TS_01')
+        prot.createOutputStep('TS_01')
+
+        self.assertEqual(self._published(prot), ['TS_01'])
+
+    def testATomogramThatCouldNotBeMaskedIsNotPublishedAfterContinue(self):
+        # The mask of TS_01 does not fit its tomogram: nothing is written for it
+        prot = self._newProtocol({'TS_01': (4, 8, 8)}, {'TS_01': (4, 8, 6)})
+        prot.processMaskStep('TS_01')
+        prot.applyMaskStep('TS_01')
+
+        # What Continue rebuilds: the same run with every in-memory state lost
+        prot.failedApixTsIds, prot.failedDimsTsIds = [], []
+        prot.createOutputStep('TS_01')
+
+        self.assertEqual(self._published(prot), [], "A tomogram whose masked file was never written was published.")

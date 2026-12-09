@@ -79,9 +79,15 @@ class ProtTsConvertCoordinates3d(EMProtocol, ProtTomoBase):
 
         sr = self.inputSetOfTomograms.get().getSamplingRate()
 
-        self.getOutputSetOfCoordinates3Ds()
+        outputCoords = self.getOutputSetOfCoordinates3Ds()
+        if len(outputCoords):
+            # Published by a previous execution of this step, e.g. before a Continue
+            self.info('The coordinates are already converted, skipping.')
+            return
         tomoDict = self.getTomoDict()
 
+        # Every coordinate is converted before anything is published
+        newCoords = []
         for coor3d in sotsc3d:
             tsId = coor3d.getTsId()
 
@@ -94,10 +100,13 @@ class ProtTsConvertCoordinates3d(EMProtocol, ProtTomoBase):
                 newCoord3D.setY(coor3d.getY()/sr, CENTER_GRAVITY)
                 newCoord3D.setZ(coor3d.getZ()/sr, CENTER_GRAVITY)
                 newCoord3D.setScore(coor3d.getScore())
-                
+
                 newCoord3D.setVolId(tomo.getObjId())
-                self.outputSetOfCoordinates3D.append(newCoord3D)
-                self.outputSetOfCoordinates3D.update(newCoord3D)
+                newCoords.append(newCoord3D)
+
+        for newCoord3D in newCoords:
+            outputCoords.append(newCoord3D)
+            outputCoords.update(newCoord3D)
 
         self.outputSetOfCoordinates3D.write()
 

@@ -24,6 +24,7 @@
 # *
 # **************************************************************************
 import tempfile
+from unittest import mock
 
 from pyworkflow.tests import BaseTest
 from tomo.constants import SCIPION
@@ -31,7 +32,9 @@ from tomo.objects import (SetOfTiltSeriesCoordinates, TiltSeriesCoordinate,
                           SetOfSubTomograms, SetOfTomograms, Tomogram,
                           SetOfCoordinates3D, Coordinate3D, SubTomogram,
                           SetOfTiltSeries, TiltSeries, TiltImage, LandmarkModel,
-                          CTFTomo)
+                          CTFTomo, SetOfLandmarkModels, SetOfCTFTomoSeries, CTFTomoSeries, TiltSeriesDict)
+from tomo.tests.protocol_test_utils import SyntheticInputsTest, countReads, HiddenItems
+from tomo.protocols.protocol_streaming_base import TERMINAL_STALL_POLLS, iterItemsByIds
 
 TS_1 = "TS_1"
 TS_2 = "TS_2"
@@ -234,3 +237,144 @@ class TestTomoModel(BaseTest):
         self.assertEqual(2, lm.getCount(), "Count not increased when not empty.")
 
         str(lm)
+
+
+class TestItemsKeptAfterIterating(SyntheticInputsTest):
+    """Iterating a Set may hand over the same object for every row: what these helpers return must not change
+    when the Set is iterated again."""
+
+    def testTheFirstEnabledTiltImageStaysTheSame(self):
+        tsSet = self._tsSet('ts', {'TS_01': 3}, enabled={'TS_01': [False, True, True]}).get()
+        ts = tsSet.getFirstItem()
+
+        ti = ts.getFirstEnabledItem()
+        for _ in ts:
+            pass
+
+        self.assertEqual(ti.getAcquisitionOrder(), 2)
+
+    def _landmarkModels(self, tsSet, tsIds):
+        lms = SetOfLandmarkModels(filename=self._newSetFile('landmarks'))
+        lms.setSetOfTiltSeries(tsSet)
+        for tsId in tsIds:
+            lms.append(LandmarkModel(tsId=tsId, fileName='%s.sfid' % tsId))
+        lms.write()
+        return lms
+
+    def testLandmarkModelsFoundByTsIdStayApart(self):
+        tsSet = self._tsSet('ts', {'TS_01': 3, 'TS_02': 3}).get()
+        lms = self._landmarkModels(tsSet, ['TS_01', 'TS_02'])
+
+        first = lms.getLandmarkModelFromTsId('TS_01')
+        lms.getLandmarkModelFromTsId('TS_02')
+
+        self.assertEqual(first.getTsId(), 'TS_01')
+
+    def testEachLandmarkModelKeepsItsOwnTiltSeries(self):
+        tsSet = self._tsSet('ts', {'TS_01': 3, 'TS_02': 3}).get()
+        lms = self._landmarkModels(tsSet, ['TS_01', 'TS_02'])
+
+        first = lms.completeLandmarkModel(LandmarkModel(tsId='TS_01'))
+        lms.completeLandmarkModel(LandmarkModel(tsId='TS_02'))
+
+        self.assertEqual(first.getTiltSeries().getTsId(), 'TS_01')
+
+    def testCtfSeriesTakenByIdStayApart(self):
+        tsSet = self._tsSet('ts', {'TS_01': 3, 'TS_02': 3}).get()
+        ctfs = SetOfCTFTomoSeries(filename=self._newSetFile('ctfs'))
+        ctfs.setSetOfTiltSeries(tsSet)
+        for ts in tsSet.iterItems(iterate=False):
+            ctfSeries = CTFTomoSeries(tsId=ts.getTsId())
+            ctfSeries.setTiltSeries(ts)
+            ctfs.append(ctfSeries)
+        ctfs.write()
+
+        first = ctfs[1]
+        ctfs[2]
+
+        self.assertEqual((first.getTsId(), first.getTiltSeries().getTsId()), ('TS_01', 'TS_01'))
+
+
+class TestTiltSeriesDictStreaming(SyntheticInputsTest):
+    """The legacy streaming helper discovers new tilt series from the Set itself, reading only what arrived."""
+
+    def testNewTiltSeriesAreFoundOnceWithoutReopeningTheInputFile(self):
+        inputSet = self._tsSet('input', {'TS_01': 3}, closed=False).get()
+        found = []
+        tsDict = TiltSeriesDict(inputSet, None, newItemsCallback=found.extend, doneItemsCallback=lambda ids: None)
+        patch, read = countReads(inputSet)
+
+        reopened = AssertionError('The input was reopened from its file')
+        with patch, mock.patch.object(inputSet, 'getClass', side_effect=reopened), \
+                mock.patch('tomo.objects.os.path.getmtime', side_effect=reopened):
+            tsDict.update()
+            self._appendTs('input', {'TS_02': 3})
+            tsDict.update()
+            tsDict.update()
+
+        self.assertEqual(found, ['TS_01', 'TS_02'])
+        self.assertEqual([ti.getTiltAngle() for ti in tsDict.getTiList('TS_02')], [-30, 0, 30])
+        self.assertEqual(sorted(read), [1, 2], "Every check re-read the whole input instead of only what arrived.")
+        self.assertTrue(tsDict._TiltSeriesDict__inputClosed)
+
+    def testAClosedInputCountsAsClosedOnlyOnceAllItsTiltSeriesAreVisible(self):
+        inputSet = self._tsSet('input', {'TS_01': 3, 'TS_02': 3}).get()
+        found = []
+        tsDict = TiltSeriesDict(inputSet, None, newItemsCallback=found.extend, doneItemsCallback=lambda ids: None)
+
+        with HiddenItems(inputSet, [2]) as hidden:
+            tsDict.update()
+            self.assertFalse(tsDict._TiltSeriesDict__inputClosed, "TS_02 is not visible yet: the input is not complete.")
+            hidden.show()
+            tsDict.update()
+
+        self.assertEqual(found, ['TS_01', 'TS_02'])
+        self.assertTrue(tsDict._TiltSeriesDict__inputClosed)
+
+    def testAClosedInputThatNeverShowsAllItsTiltSeriesFails(self):
+        inputSet = self._tsSet('input', {'TS_01': 3, 'TS_02': 3}).get()
+        tsDict = TiltSeriesDict(inputSet, None, newItemsCallback=lambda ids: None, doneItemsCallback=lambda ids: None)
+
+        with HiddenItems(inputSet, [2]):
+            with self.assertRaisesRegex(RuntimeError, 'not coming'):
+                for _ in range(TERMINAL_STALL_POLLS):
+                    tsDict.update()
+
+
+class TestItemsByIds(SyntheticInputsTest):
+    """Batches of items are loaded by their ids, also from Sets that cannot filter by an id list."""
+
+    def _withoutIdLists(self, inputSet):
+        realIter = inputSet.iterItems
+
+        def iterItems(*args, **kwargs):
+            if ' IN (' in str(kwargs.get('where') or ''):
+                raise NotImplementedError('Unsupported where expression: %s' % kwargs['where'])
+            return realIter(*args, **kwargs)
+        return mock.patch.object(inputSet, 'iterItems', side_effect=iterItems)
+
+    def testTheItemsOfAnIdListAreLoaded(self):
+        tsSet = self._tsSet('ts', {'TS_01': 3, 'TS_02': 3, 'TS_03': 3}).get()
+
+        self.assertEqual(sorted(ts.getTsId() for ts in iterItemsByIds(tsSet, [3, 1])), ['TS_01', 'TS_03'])
+
+    def testASetThatCannotFilterByIdListsLoadsThemOneByOne(self):
+        tsSet = self._tsSet('ts', {'TS_01': 3, 'TS_02': 3, 'TS_03': 3}).get()
+
+        with self._withoutIdLists(tsSet):
+            tsIds = sorted(ts.getTsId() for ts in iterItemsByIds(tsSet, [3, 1]))
+
+        self.assertEqual(tsIds, ['TS_01', 'TS_03'])
+
+    def testLateTiltSeriesAreRecoveredFromSetsThatCannotFilterByIdLists(self):
+        inputSet = self._tsSet('input', {'TS_01': 3, 'TS_02': 3}).get()
+        found = []
+        tsDict = TiltSeriesDict(inputSet, None, newItemsCallback=found.extend, doneItemsCallback=lambda ids: None)
+
+        with HiddenItems(inputSet, [2]) as hidden:
+            tsDict.update()
+            hidden.show()
+            with self._withoutIdLists(inputSet):
+                tsDict.update()
+
+        self.assertEqual(found, ['TS_01', 'TS_02'])

@@ -22,14 +22,18 @@
 # *  e-mail address 'scipion-users@lists.sourceforge.net'
 # *
 # **************************************************************************
+import json
 import unittest
 from typing import Dict, Optional, Set, Tuple
 
+import pyworkflow.protocol.constants as cons
 from pwem import ALIGN_2D
+from pwem.emlib.image.image_readers import ImageReadersRegistry
+from pyworkflow.protocol.protocol import FunctionStep
 from pyworkflow.tests import setupTestProject, DataSet
 from pyworkflow.utils import magentaStr, weakImport
 from tomo.objects import TiltImage, SetOfTiltSeries
-from tomo.protocols import ProtImportTs, ProtExclViewFilter
+from tomo.protocols import ProtImportTs, ProtExclViewFilter, protocol_ts_exclude_views_filter
 from tomo.protocols.protocol_ts_exclude_views_filter import (
     QualityFilterModes, IN_TS_SET, MIN_TILT, MAX_TILT, MAX_SX, MAX_SY,
     MIN_DOSE, MAX_DOSE, QUALITY_FILTER, DARK_SENSITIVITY,
@@ -40,6 +44,7 @@ from tomo.tests import (
     FILTER_EXCLUDED_TS, DataSet_FilterExcludedTs, TS_POS6, TS_POS8,
 )
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from tomo.tests.protocol_test_utils import SyntheticInputsTest, ANGLES, countReads, HiddenItems
 from tomo.utils import existsPlugin
 
 with weakImport("imod"):
@@ -565,3 +570,149 @@ class TestExclViewFilterAligned(_TestExclViewFilterBase):
             excludedViewsDict={TS_POS6: set(), TS_POS8: set()},
             isHeterogeneousSet=True,
         )
+
+
+class TestExclViewFilterStreaming(SyntheticInputsTest):
+    """Streaming contracts of the tilt-series view exclusion generator.
+
+    The generator runs on a real project with real Sets; only the step scheduling and the poll
+    sleep are intercepted, so no external dataset is needed.
+    """
+    OUT_NAME = ProtExclViewFilter._possibleOutputs.tiltSeries.name
+    FAILED_NAME = ProtExclViewFilter._possibleOutputs.failedTiltSeries.name
+
+    def _newProtocol(self, tilts, closed=True, minViews=1):
+        prot = self.proj.newProtocol(ProtExclViewFilter, minViews=minViews,
+                                     qualityFilterFactor=QualityFilterModes.disabled.value)
+        prot.inTsSet.copy(self._tsSet('input', tilts, closed=closed))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def _runFilterGenerator(self, prot, onPoll=None):
+        """The tsIds the generator scheduled, and whether it closed the output."""
+        scheduled, closed = self._runGenerator(prot, protocol_ts_exclude_views_filter, 'excludeViewFilteringStep',
+                                               'closeOutputSetsStep', onPoll=onPoll)
+        return [args[0] for args in scheduled], closed
+
+    def _published(self, prot, name=None):
+        return self._tsContents(getattr(prot, name or self.OUT_NAME, None))
+
+    def testContinueDoesNotFilterAPublishedOrRejectedTiltSeriesAgain(self):
+        # TS_02 keeps fewer views than required, so it ends in the failed output
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 2, 'TS_03': 3}, minViews=3)
+        self._runFilterGenerator(prot)
+        for func, args in self.workSteps[:2]:
+            func(*args)
+        self.assertEqual((self._published(prot), self._published(prot, self.FAILED_NAME)), ({'TS_01': 3}, {'TS_02': 2}))
+
+        # What Continue rebuilds: the same run with every in-memory state lost.
+        prot.itemTsIdReadList = []
+        scheduled, closed = self._runFilterGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_03'], "Only the tilt series missing from both outputs may be filtered again.")
+        self.assertTrue(closed)
+
+    def testAnEmptyTiltSeriesDoesNotKeepTheRunPolling(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 0})
+
+        scheduled, closed = self._runFilterGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_01'])
+        self.assertTrue(closed, "The input is closed and nothing else can be filtered: the output must be closed.")
+
+    def testAFilteringStepRunsFromItsPersistedArguments(self):
+        prot = self._newProtocol({'TS_01': 3})
+        self._runFilterGenerator(prot)
+        func, args = self.workSteps[0]
+
+        # Continue only has what the step stored, not the objects it was created with
+        persisted = json.loads(FunctionStep(func, func.__name__, *args).argsStr.get())
+        func(*persisted)
+
+        self.assertEqual(self._published(prot), {'TS_01': len(ANGLES)},
+                         "The step could not filter anything from its persisted arguments: %s" % persisted)
+
+    def testAFailedRunStopsTheGeneratorWithoutClosingTheOutput(self):
+        prot = self._newProtocol({'TS_01': 3})
+        prot.setStatus(cons.STATUS_FAILED)
+
+        scheduled, closed = self._runFilterGenerator(prot)
+
+        self.assertEqual(scheduled, [], "The executor is already joining the generator: it must not schedule more work.")
+        self.assertFalse(closed)
+
+    def testPollingOnlyReadsTheTiltSeriesItHasNotSeen(self):
+        prot = self._newProtocol({'TS_01': 3}, closed=False)
+        patch, read = countReads(prot._getInTsSet())
+
+        def produce(polls):
+            if polls == 4:  # TS_02 arrives after a few idle polls and the producer closes
+                self._appendTs('input', {'TS_02': 3})
+
+        with patch:
+            scheduled, closed = self._runFilterGenerator(prot, onPoll=produce)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'])
+        self.assertTrue(closed)
+        self.assertEqual(sorted(read), [1, 2], "Every poll re-read the whole input instead of only the tilt series not seen yet.")
+
+    def testATiltSeriesVisibleAfterLaterOnesIsStillFiltered(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, closed=False)
+        # TS_01 (id 1) becomes visible only after TS_02 (id 2) was seen
+        patch, read = countReads(prot._getInTsSet(), hideOnce=[1])
+
+        def close(polls):
+            if polls == 1:
+                self._appendTs('input', {})
+
+        with patch:
+            scheduled, closed = self._runFilterGenerator(prot, onPoll=close)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The late tilt series was never filtered.")
+        self.assertTrue(closed)
+
+    def testATiltSeriesVisibleAfterLaterOnesIsFilteredWhileTheInputIsOpen(self):
+        # A producer working in parallel publishes TS_01 (id 1) after TS_02 (id 2)
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, closed=False)
+        patch, read = countReads(prot._getInTsSet(), hideOnce=[1])
+        scheduledWhileOpen = []
+
+        def poll(polls):
+            if polls == 1:
+                scheduledWhileOpen.append(sorted(args[0] for _, args in self.workSteps))
+                self._appendTs('input', {})
+
+        with patch:
+            scheduled, closed = self._runFilterGenerator(prot, onPoll=poll)
+
+        self.assertEqual(scheduledWhileOpen, [['TS_01', 'TS_02']],
+                         "TS_01 waited for the producer to close to be filtered.")
+        self.assertEqual(sorted(read), [1, 2], "A tilt series was read more than once.")
+
+    def testDarkFlagsCoverEveryViewOfTheTiltSeries(self):
+        prot = self._newProtocol({'TS_01': 3})
+        prot.qualityFilterFactor.set(QualityFilterModes.balanced.value)
+        prot._initialize()
+        ts = prot._getInTsSet().getFirstItem()
+        imgStack = ImageReadersRegistry.open(ts.getFirstItem().getFileName())
+
+        darkDict = prot._compute_dark_flags(ts, imgStack)
+
+        self.assertEqual(sorted(darkDict), [1, 2, 3], "Each view must get its own dark analysis, not the last one repeated.")
+
+    def testAClosedInputIsWaitedForUntilAllItsItemsAreVisible(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        # The producer closed declaring two tilt series, but TS_02 becomes visible two polls later
+        with HiddenItems(prot._getInTsSet(), [2]) as hidden:
+            scheduled, closed = self._runFilterGenerator(prot, onPoll=lambda polls: polls == 2 and hidden.show())
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The output was closed before TS_02 was visible.")
+        self.assertTrue(closed)
+
+    def testAClosedInputThatNeverShowsAllItsItemsFails(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+
+        with HiddenItems(prot._getInTsSet(), [2]):
+            with self.assertRaisesRegex(RuntimeError, 'not coming', msg="TS_02 was silently left out."):
+                self._runFilterGenerator(prot)

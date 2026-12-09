@@ -25,6 +25,9 @@
 from pyworkflow.tests import BaseTest, setupTestProject
 from . import DataSet
 
+from tomo.objects import SetOfTomograms, SetOfTomoMasks, Tomogram, TomoMask
+from tomo.tests.protocol_test_utils import SyntheticInputsTest
+
 from tomo.protocols.protocol_mesh_from_segmentation import ProtMeshFromSegmentation
 from tomo.protocols.protocol_import_tomograms import ProtImportTomograms, OUTPUT_NAME
 from tomo.protocols.protocol_import_tomomasks import ProtImportTomomasks
@@ -71,3 +74,55 @@ class TestMeshFromSegmentation(BaseTest):
         self.launchProtocol(protMesh)
         self.assertSetSize(getattr(protMesh, ProtMeshFromSegmentation._OUTPUT_NAME), size=3892,
                            msg='mesh from segmentation failed')
+
+
+class TestMeshFromSegmentationSteps(SyntheticInputsTest):
+    """Which tilt series get a mesh, when the output may be closed, and what Continue keeps."""
+
+    def _newProtocol(self, maskTsIds, tomoTsIds):
+        prot = self.proj.newProtocol(ProtMeshFromSegmentation, numberOfThreads=3, applySkeletonization=False,
+                                     density=50.0)
+        prot.inputMasks.copy(self._volumeSet('masks', SetOfTomoMasks, TomoMask, {t: (8, 8, 8) for t in maskTsIds}))
+        prot.inputTomograms.copy(self._volumeSet('tomograms', SetOfTomograms, Tomogram,
+                                                 {t: (8, 8, 8) for t in tomoTsIds}))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def testOnlyTiltSeriesWithMaskAndTomogramAreProcessed(self):
+        prot = self._newProtocol(['TS_01', 'TS_02'], ['TS_01'])
+
+        prot._initialize()
+
+        self.assertEqual(sorted(prot.masks), ['TS_01'], "TS_02 has no tomogram to build its mesh on.")
+        self.assertEqual(sorted(prot.tomos), ['TS_01'])
+
+    def testTheOutputIsClosedOnlyAfterEveryTiltSeriesIsProcessed(self):
+        prot = self._newProtocol(['TS_01', 'TS_02'], ['TS_01', 'TS_02'])
+
+        prot._insertAllSteps()
+
+        processIds = {str(step.getIndex()) for step in prot._steps if step.funcName.get() == 'processTomogramStep'}
+        closeStep = prot._steps[-1]
+        self.assertEqual(closeStep.funcName.get(), 'closeOutputSet')
+        self.assertEqual({str(p) for p in closeStep.getPrerequisites()}, processIds,
+                         "With several threads the output could be closed while meshes are still being built.")
+
+    def testContinueKeepsEveryMeshApart(self):
+        prot = self._newProtocol(['TS_01', 'TS_02'], ['TS_01', 'TS_02'])
+        prot._initialize()
+        prot.processTomogramStep('TS_01')
+        meshes = getattr(prot, prot._possibleOutputs.meshes.name)
+        ts01Points = len(meshes)
+
+        # What Continue rebuilds: the same run with every in-memory state lost, and the TS_01 step run again
+        prot._initialize()
+        prot.processTomogramStep('TS_01')
+        prot.processTomogramStep('TS_02')
+
+        groups = {}
+        for point in meshes.iterCoordinates():
+            groups.setdefault(point.getTomoId(), set()).add(point.getGroupId())
+        self.assertEqual(sum(1 for p in meshes.iterCoordinates() if p.getTomoId() == 'TS_01'), ts01Points,
+                         "The mesh of TS_01 was built twice.")
+        self.assertFalse(groups['TS_01'] & groups['TS_02'], "Meshes of different tomograms share a group id: %s" % groups)

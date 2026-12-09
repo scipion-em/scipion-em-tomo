@@ -26,7 +26,9 @@
 import os
 from os.path import join, exists, abspath
 from typing import List, Optional
+from unittest import mock
 
+import mrcfile
 import numpy as np
 
 from pyworkflow import exceptions
@@ -791,3 +793,45 @@ class TestImportTomogramsOddEven(TestBaseCentralizedLayer):
                             hasHalves=hasOddEven,
                             testSetAcqObj=acq,
                             testAcqObj=acq)
+
+
+class TestImportTsPublication(BaseTest):
+    """A tilt series that fails to import must not stay published, empty or half filled."""
+
+    @classmethod
+    def setUpClass(cls):
+        setupTestProject(cls)
+
+    def setUp(self):
+        self.dataDir = self.getOutputPath(self._testMethodName)
+        os.makedirs(self.dataDir, exist_ok=True)
+        for tsId in ('TS_01', 'TS_02'):
+            with mrcfile.new(join(self.dataDir, '%s.mrcs' % tsId), overwrite=True) as mrc:
+                mrc.set_data(np.zeros((3, 8, 8), dtype=np.float32))
+        # Runs resolve their paths from the project folder, as when launched
+        cwd = os.getcwd()
+        os.chdir(self.proj.getPath())
+        self.addCleanup(os.chdir, cwd)
+
+    def testAFailedTiltSeriesIsNotPublished(self):
+        prot = self.proj.newProtocol(ProtImportTs, filesPath=self.dataDir, filesPattern='{TS}.mrcs', anglesFrom=0,
+                                     minAngle=-30, maxAngle=30, stepAngle=30, voltage=300, samplingRate=1.0,
+                                     tiltAxisAngle=85, dosePerFrame=3.0)
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot._initialize()
+        realCopyOrLink, copies = prot.copyOrLink, []
+
+        def failOnSecondViewOfTs01(source, destination):
+            copies.append(source)
+            if source.endswith('TS_01.mrcs') and copies.count(source) == 2:
+                raise OSError('No space left on device')
+            realCopyOrLink(source, destination)
+
+        with mock.patch.object(prot, 'copyOrLink', side_effect=failOnSecondViewOfTs01):
+            prot.importStep()
+
+        outTsSet = getattr(prot, prot.OUTPUT_NAME)
+        self.assertEqual({ts.getTsId(): len(ts) for ts in outTsSet}, {'TS_02': 3},
+                         "TS_01 failed to import: it must not be published.")
+        self.assertIn('TS_01', prot.failedTs.get())

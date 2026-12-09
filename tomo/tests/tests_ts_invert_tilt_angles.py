@@ -38,6 +38,7 @@ from tomo.protocols.protocol_import_ctf import ImportChoice
 from tomo.protocols.protocol_invert_tilt_angles import IN_TS_SET, IN_CTF_SET
 from tomo.tests import DataSetRe4STATuto, RE4_STA_TUTO, TS_03, TS_54
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from tomo.tests.protocol_test_utils import SyntheticInputsTest
 
 
 class TestTsInvertTiltAngles(TestBaseCentralizedLayer):
@@ -161,5 +162,20 @@ class TestTsInvertTiltAngles(TestBaseCentralizedLayer):
             self.assertTrue(np.all(abs(expectedTiltsDict[tsId] - resultingTiltsDict[tsId]) <= 1e-4))
 
 
+class TestTsInvertTiltAnglesSteps(SyntheticInputsTest):
+    """An inversion step can run again, as Continue does after a crash, without breaking the output."""
 
+    def testARepeatedInversionPublishesTheTiltSeriesOnce(self):
+        prot = self.proj.newProtocol(ProtInvertTiltAngles)
+        getattr(prot, IN_TS_SET).copy(self._tsSet('input', {'TS_01': 3}))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot._initialize()
 
+        # The step published and is run again (it was not marked as finished before a crash)
+        prot._invertAnglesStep('TS_01')
+        prot._invertAnglesStep('TS_01')
+
+        outTsSet = getattr(prot, prot._possibleOutputs.tiltSeries.name)
+        self.assertEqual(self._tsContents(outTsSet), {'TS_01': 3})
+        self.assertEqual([ti.getTiltAngle() for ti in outTsSet.getFirstItem().iterItems(orderBy='id')], [30, 0, -30])

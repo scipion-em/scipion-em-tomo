@@ -22,16 +22,21 @@
 # *  e-mail address 'scipion-users@lists.sourceforge.net'
 # *
 # **************************************************************************
+import json
 from typing import Optional, Type
+from unittest import mock
 
+import pyworkflow.protocol.constants as cons
 from pwem import ALIGN_2D
+from pyworkflow.protocol.protocol import FunctionStep
 from pyworkflow.tests import setupTestProject, DataSet
 from pyworkflow.utils import magentaStr, cyanStr, weakImport
 from tomo.objects import SetOfTiltSeries
-from tomo.protocols import ProtImportTs
+from tomo.protocols import ProtImportTs, protocol_assignTransformationTS
 from tomo.protocols.protocol_assignTransformationTS import ProtAssignTransformationMatrixTiltSeries
 from tomo.tests import RE4_STA_TUTO, DataSetRe4STATuto, TS_03, TS_54
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+from tomo.tests.protocol_test_utils import SyntheticInputsTest, ANGLES, countReads, HiddenItems
 
 with weakImport("imod"):
     from imod.constants import OUTPUT_TILTSERIES_NAME
@@ -219,3 +224,148 @@ class TestAssignTransformationTS(TestBaseCentralizedLayer):
         self.assertIn("transformation matrix", errorMsg,
                       f"Validation error should mention missing transformation "
                       f"matrix. Got: {errorMsg}")
+
+
+class TestAssignTransformationTsStreaming(SyntheticInputsTest):
+    """Streaming contracts of the tilt-series alignment assignment generator.
+
+    The generator runs on a real project with real Sets; only the step scheduling and the poll
+    sleep are intercepted, so no external dataset is needed.
+    """
+    OUT_NAME = ProtAssignTransformationMatrixTiltSeries._possibleOutputs.tiltSeries.name
+
+    def _newProtocol(self, tilts, toTilts=None, toClosed=True):
+        prot = self.proj.newProtocol(ProtAssignTransformationMatrixTiltSeries)
+        prot.getTMSetOfTiltSeries.copy(self._tsSet('from', tilts, aligned=True))
+        prot.setTMSetOfTiltSeries.copy(self._tsSet('to', tilts if toTilts is None else toTilts, closed=toClosed))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        return prot
+
+    def _runAssignGenerator(self, prot, onPoll=None):
+        """The tsIds the generator scheduled, and whether it closed the output."""
+        scheduled, closed = self._runGenerator(prot, protocol_assignTransformationTS, 'assignTrMatStep',
+                                               'closeOutputSetsStep', onPoll=onPoll)
+        return [args[0] for args in scheduled], closed
+
+    def _published(self, prot):
+        return self._tsContents(getattr(prot, self.OUT_NAME, None))
+
+    def testAnEmptyAlignmentInputIsReportedWithoutBreakingTheValidation(self):
+        # e.g. a workflow whose protocol giving the alignment could not be imported
+        prot = self.proj.newProtocol(ProtAssignTransformationMatrixTiltSeries)
+        prot.setTMSetOfTiltSeries.copy(self._tsSet('to', {'TS_01': 3}))
+        errors = prot.validate()
+        self.assertTrue(any('Tilt-series from which to take the alignment' in error for error in errors), errors)
+        self.assertFalse(any('NoneType' in error for error in errors), errors)
+
+    def testContinueDoesNotAssignAPublishedTiltSeriesAgain(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        self._runAssignGenerator(prot)
+        func, args = self.workSteps[0]
+        func(*args)
+
+        # What Continue rebuilds: the same run with every in-memory state lost.
+        prot.tsIdsReadFrom, prot.tsIdsReadTo = [], []
+        scheduled, closed = self._runAssignGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_02'])
+        self.assertTrue(closed)
+
+    def testAnEmptyTiltSeriesDoesNotKeepTheRunPolling(self):
+        # TS_02 has no tilt images in the target set: there is nothing to assign to it
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, toTilts={'TS_01': 3, 'TS_02': 0})
+
+        scheduled, closed = self._runAssignGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_01'])
+        self.assertTrue(closed, "Both inputs are closed and nothing else can be assigned: the output must be closed.")
+
+    def testAFailedAssignmentPublishesNoPartialTiltSeries(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        self._runAssignGenerator(prot)
+        realUpdate, views = prot.updateTiTrMatrix, []
+
+        def failOnSecondViewOfTs01(ti):
+            views.append(ti.getTsId())
+            if ti.getTsId() == 'TS_01' and views.count('TS_01') == 2:
+                raise ValueError('The alignment of this view cannot be scaled')
+            realUpdate(ti)
+
+        # The second view of TS_01 fails: its assignment breaks half way through
+        with mock.patch.object(prot, 'updateTiTrMatrix', side_effect=failOnSecondViewOfTs01):
+            self._runWorkSteps()
+
+        self.assertEqual(self._published(prot), {'TS_02': len(ANGLES)},
+                         "A tilt series whose assignment failed must stay unpublished, so Continue assigns it again.")
+
+    def testAnAssignmentStepRunsFromItsPersistedArguments(self):
+        prot = self._newProtocol({'TS_01': 3})
+        self._runAssignGenerator(prot)
+        func, args = self.workSteps[0]
+
+        # Continue only has what the step stored, not the objects it was created with
+        persisted = json.loads(FunctionStep(func, func.__name__, *args).argsStr.get())
+        func(*persisted)
+
+        self.assertEqual(self._published(prot), {'TS_01': len(ANGLES)},
+                         "The step could not assign anything from its persisted arguments: %s" % persisted)
+        ts = getattr(prot, self.OUT_NAME).getFirstItem()
+        self.assertEqual([ti.getTransform().getShifts()[:2] for ti in ts.iterItems(orderBy='id')], [(2.0, 4.0)] * len(ANGLES))
+
+    def testAFailedRunStopsTheGeneratorWithoutClosingTheOutput(self):
+        prot = self._newProtocol({'TS_01': 3})
+        prot.setStatus(cons.STATUS_FAILED)
+
+        scheduled, closed = self._runAssignGenerator(prot)
+
+        self.assertEqual(scheduled, [], "The executor is already joining the generator: it must not schedule more work.")
+        self.assertFalse(closed)
+
+    def testPollingOnlyReadsTheTiltSeriesItHasNotSeen(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, toTilts={'TS_01': 3}, toClosed=False)
+        patchFrom, readFrom = countReads(prot.getInTsSetFrom())
+        patchTo, readTo = countReads(prot.getInTsSetTo())
+
+        def produce(polls):
+            if polls == 4:  # TS_02 reaches the target set after a few idle polls and its producer closes
+                self._appendTs('to', {'TS_02': 3})
+
+        with patchFrom, patchTo:
+            scheduled, closed = self._runAssignGenerator(prot, onPoll=produce)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'])
+        self.assertTrue(closed)
+        self.assertEqual((sorted(readFrom), sorted(readTo)), ([1, 2], [1, 2]),
+                         "Every poll re-read the whole inputs instead of only the tilt series not seen yet.")
+
+    def testATiltSeriesVisibleAfterLaterOnesIsStillAssigned(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, toClosed=False)
+        # In the target set, TS_01 (id 1) becomes visible only after TS_02 (id 2) was seen
+        patchTo, readTo = countReads(prot.getInTsSetTo(), hideOnce=[1])
+
+        def close(polls):
+            if polls == 1:
+                self._appendTs('to', {})
+
+        with patchTo:
+            scheduled, closed = self._runAssignGenerator(prot, onPoll=close)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The late tilt series was never assigned.")
+        self.assertTrue(closed)
+
+    def testAClosedInputIsWaitedForUntilAllItsItemsAreVisible(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        # The producer closed declaring two tilt series, but TS_02 becomes visible two polls later
+        with HiddenItems(prot.getInTsSetTo(), [2]) as hidden:
+            scheduled, closed = self._runAssignGenerator(prot, onPoll=lambda polls: polls == 2 and hidden.show())
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The output was closed before TS_02 was visible.")
+        self.assertTrue(closed)
+
+    def testAClosedInputThatNeverShowsAllItsItemsFails(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+
+        with HiddenItems(prot.getInTsSetTo(), [2]):
+            with self.assertRaisesRegex(RuntimeError, 'not coming', msg="TS_02 was silently left out."):
+                self._runAssignGenerator(prot)

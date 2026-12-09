@@ -88,14 +88,20 @@ class ProtCorrectTiltOffset(EMProtocol, ProtTomoBase):
         newSetTs = self._createSet(SetOfTiltSeries, 'tiltseries%s.sqlite', suffix)
         newSetTs.copyInfo(inputData)
         newSetTs.copyAttributes(inputData)
+        # The angular range of the Set, when known, moves with its tilt series
+        setAcq = newSetTs.getAcquisition()
+        if setAcq.getAngleMin() is not None:
+            setAcq.setAngleMin(setAcq.getAngleMin() + offset)
+        if setAcq.getAngleMax() is not None:
+            setAcq.setAngleMax(setAcq.getAngleMax() + offset)
 
         for ts in inputData:
             newTs = TiltSeries(tsId=ts.getTsId())
             newTs.copyInfo(ts)
             newSetTs.append(newTs)
-            tomoAcq = ts.getAcquisition()
+            tomoAcq = ts.getAcquisition().clone()
             tomoAcq.setAngleMax(tomoAcq.getAngleMax() + offset)
-            tomoAcq.setAngleMax(tomoAcq.getAngleMin() + offset)
+            tomoAcq.setAngleMin(tomoAcq.getAngleMin() + offset)
             newTs.setAcquisition(tomoAcq)
             for ti in ts:
                 newTi = TiltImage()
@@ -105,7 +111,7 @@ class ProtCorrectTiltOffset(EMProtocol, ProtTomoBase):
 
             newTs.setDim(ts.getDim())
             newTs.write()
-            newSetTs.update(ts)
+            newSetTs.update(newTs)
 
         newSetTs.write()
         self._store()
