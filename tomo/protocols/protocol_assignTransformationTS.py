@@ -300,6 +300,9 @@ class ProtAssignTransformationMatrixTiltSeries(EMProtocol, ProtStreamingBase, To
     def _validate(self) -> List[str]:
         validateMsgs = []
         fromTsSet = self.getInTsSetFrom()
+        if fromTsSet is None:
+            # Empty input: the form already says so
+            return validateMsgs
         # The "from" TS set is expected to have alignment
         for ts in fromTsSet.iterItems():
             if not ts.hasAlignment():

@@ -251,6 +251,14 @@ class TestAssignTransformationTsStreaming(SyntheticInputsTest):
     def _published(self, prot):
         return self._tsContents(getattr(prot, self.OUT_NAME, None))
 
+    def testAnEmptyAlignmentInputIsReportedWithoutBreakingTheValidation(self):
+        # e.g. a workflow whose protocol giving the alignment could not be imported
+        prot = self.proj.newProtocol(ProtAssignTransformationMatrixTiltSeries)
+        prot.setTMSetOfTiltSeries.copy(self._tsSet('to', {'TS_01': 3}))
+        errors = prot.validate()
+        self.assertTrue(any('Tilt-series from which to take the alignment' in error for error in errors), errors)
+        self.assertFalse(any('NoneType' in error for error in errors), errors)
+
     def testContinueDoesNotAssignAPublishedTiltSeriesAgain(self):
         prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
         self._runAssignGenerator(prot)
