@@ -352,6 +352,25 @@ class TestComposeTsStreaming(SyntheticInputsTest):
         self.assertEqual(scheduled, ['TS_01'])
         self.assertEqual(sorted(self.composeSteps[0][1][1]), [1, 2, 3], "The late micrograph was left out of its tilt series.")
 
+    def testAMicrographVisibleAfterLaterOnesIsComposedWhileTheInputIsOpen(self):
+        # A producer working in parallel (e.g. the motion correction) publishes id 2 after id 3
+        self._writeMdoc('TS_01')
+        prot = self._newProtocol(self._closedMics(['TS_01'], closed=False))
+        patch, read = countReads(prot.getInMics(), hideOnce=[2])
+        scheduledWhileOpen = []
+
+        def poll(polls):
+            if polls == 1:
+                scheduledWhileOpen.append(len(self.workSteps))
+                self._appendMics([])
+
+        with patch:
+            scheduled, closed = self._runComposeGenerator(prot, onPoll=poll)
+
+        self.assertEqual(scheduledWhileOpen, [1], "TS_01 waited for the producer to close to get its late tilt.")
+        self.assertEqual(sorted(self.composeSteps[0][1][1]), [1, 2, 3])
+        self.assertEqual(sorted(read), [1, 2, 3], "A micrograph was read more than once.")
+
     def testAClosedInputIsWaitedForUntilAllItsMicrographsAreVisible(self):
         self._writeMdoc('TS_01')
         prot = self._newProtocol(self._closedMics(['TS_01']))

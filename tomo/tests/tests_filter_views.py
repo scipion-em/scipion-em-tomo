@@ -672,6 +672,24 @@ class TestExclViewFilterStreaming(SyntheticInputsTest):
         self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The late tilt series was never filtered.")
         self.assertTrue(closed)
 
+    def testATiltSeriesVisibleAfterLaterOnesIsFilteredWhileTheInputIsOpen(self):
+        # A producer working in parallel publishes TS_01 (id 1) after TS_02 (id 2)
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3}, closed=False)
+        patch, read = countReads(prot._getInTsSet(), hideOnce=[1])
+        scheduledWhileOpen = []
+
+        def poll(polls):
+            if polls == 1:
+                scheduledWhileOpen.append(sorted(args[0] for _, args in self.workSteps))
+                self._appendTs('input', {})
+
+        with patch:
+            scheduled, closed = self._runFilterGenerator(prot, onPoll=poll)
+
+        self.assertEqual(scheduledWhileOpen, [['TS_01', 'TS_02']],
+                         "TS_01 waited for the producer to close to be filtered.")
+        self.assertEqual(sorted(read), [1, 2], "A tilt series was read more than once.")
+
     def testDarkFlagsCoverEveryViewOfTheTiltSeries(self):
         prot = self._newProtocol({'TS_01': 3})
         prot.qualityFilterFactor.set(QualityFilterModes.balanced.value)

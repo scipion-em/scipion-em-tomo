@@ -115,17 +115,18 @@ class TomoStreamingBase:
         """Add to cursor.pending the tilt series (or other items with a tsId) not read yet, skipping the ones
         in doneTsIds.
 
-        A poll reads above the watermark only, so it costs what arrived and not the whole history. Once the
-        producer is closed, ids that became visible below the watermark are listed and recovered.
+        A poll reads above the watermark only, so it costs what arrived and not the whole history. A producer
+        working in parallel publishes its ids out of order: whenever the input declares more items than were
+        seen, the ids are listed and the ones visible below the watermark are recovered, open producer or not.
 
         :return: whether the input is complete: its producer is closed and all it declares has been seen.
         """
         self._registerTs(inSet.iterItems(where='id > %d' % cursor.watermark), cursor, doneTsIds)
-        if not producerClosed:
-            return False
         if len(cursor.seenIds) < inSet.getSize():
             lateIds = set(inSet.getUniqueValues('id')) - cursor.seenIds
             self._registerTs(iterItemsByIds(inSet, lateIds), cursor, doneTsIds)
+        if not producerClosed:
+            return False
         return cursor.terminal.isComplete(inSet.getSize(), len(cursor.seenIds), inSet.getObjLabel() or 'input')
 
     @staticmethod

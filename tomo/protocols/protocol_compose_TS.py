@@ -274,22 +274,24 @@ class ProtComposeTS(EMProtocol, ProtStreamingBase, TomoStreamingBase):
         """Add to the pending micrographs only the ones not read yet.
 
         The input is read above the highest id seen, so a poll costs the new micrographs and not the
-        whole history. Once the producer is closed, ids that became visible below it are recovered, and the
-        input counts as complete (self._micsComplete) only when every micrograph it declares has been seen.
+        whole history. A producer working in parallel (e.g. the motion correction) publishes its ids out of
+        order: whenever the input declares more micrographs than were seen, the ids visible below the highest
+        one are recovered, open producer or not. The input counts as complete (self._micsComplete) only once
+        the producer is closed and every micrograph it declares has been seen.
         """
         for micId in self.processedIds.intersection(self._pendingMics):
             del self._pendingMics[micId]
         for mic in inputSet.iterItems(where='id > %d' % self._micsWatermark):
             self._pendingMics[mic.getObjId()] = mic.clone()
         self._micsWatermark = max(self._pendingMics, default=self._micsWatermark)
-        if not producerClosed:
-            self._micsComplete = False
-            return
         knownIds = self.processedIds.union(self._pendingMics)
         if len(knownIds) < inputSet.getSize():
             lateIds = sorted(set(inputSet.getUniqueValues('id')) - knownIds)
             for mic in self._loadInMics(lateIds):
                 self._pendingMics[mic.getObjId()] = mic
+        if not producerClosed:
+            self._micsComplete = False
+            return
         knownCount = len(self.processedIds.union(self._pendingMics))
         self._micsComplete = self._micsTerminal.isComplete(inputSet.getSize(), knownCount, 'input micrographs')
 
