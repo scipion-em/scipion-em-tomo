@@ -2154,7 +2154,9 @@ class SetOfSubTomogramsBase(data.SetOfVolumes):
         this set of particles.
          """
         if isinstance(coordinates, Pointer):
-            self._coordsPointer = coordinates
+            # Copy it: the same Pointer object can't be an attribute of two sets, as storing
+            # both in a protocol fails (circular reference)
+            self._coordsPointer.copy(coordinates, copyId=False)
         else:
             self._coordsPointer.set(coordinates)
 
@@ -2328,7 +2330,9 @@ class SetOfClassesSubTomograms(data.SetOfClasses):
         this set.
          """
         if isinstance(coordinates, Pointer):
-            self._coordsPointer = coordinates
+            # Copy it: the same Pointer object can't be an attribute of two sets, as storing
+            # both in a protocol fails (circular reference)
+            self._coordsPointer.copy(coordinates, copyId=False)
         else:
             self._coordsPointer.set(coordinates)
 
